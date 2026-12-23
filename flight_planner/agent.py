@@ -18,9 +18,18 @@ from google.adk.apps import App
 
 from .callbacks import audit_after_tool_callback, audit_before_tool_callback
 from .config import APP_NAME, SIM_ONLY_DISCLAIMER, get_model_name
+from .observability import (
+    ObservabilityPlugin,
+    configure_structured_logging,
+    configure_tracing,
+)
 from .sub_agents.simbrief_agent import create_simbrief_ops_agent
 from .sub_agents.weather_agent import create_weather_briefing_agent
 from .tools.simbrief_tools import plan_flight_assumptions, set_simbrief_user_id
+
+# Initialize structured JSON logging (to stderr) and custom OpenTelemetry tracer provider
+configure_structured_logging()
+configure_tracing()
 
 COORDINATOR_INSTRUCTION = f"""You are the **Chief Flight Dispatcher** (`flight_dispatcher_agent`) for an interactive MSFS2024 Flight Planning assistant built with Google ADK.
 
@@ -99,6 +108,31 @@ def create_flight_dispatcher_agent(
     )
 
 
+def create_flight_planner_app(
+    *,
+    name: str = APP_NAME,
+    model: Any | None = None,
+    weather_tools: list[Any] | None = None,
+    mcp_timeout: float = 15.0,
+    redact_llm_inputs: bool | None = None,
+) -> App:
+    """Create an ADK `App` wired with the app-wide `ObservabilityPlugin`."""
+    agent = create_flight_dispatcher_agent(
+        model=model,
+        weather_tools=weather_tools,
+        mcp_timeout=mcp_timeout,
+    )
+    return App(
+        name=name,
+        root_agent=agent,
+        plugins=[ObservabilityPlugin(redact_llm_inputs=redact_llm_inputs)],
+    )
+
+
 # Canonical ADK module-level exports discovered by `adk web`, `adk run`, `adk api_server`.
 root_agent = create_flight_dispatcher_agent()
-app = App(name=APP_NAME, root_agent=root_agent)
+app = App(
+    name=APP_NAME,
+    root_agent=root_agent,
+    plugins=[ObservabilityPlugin()],
+)

@@ -49,7 +49,8 @@ Use this table as a guided curriculum through the codebase:
 | **Custom Tools & `ToolContext`** | [flight_planner/tools/simbrief_tools.py](flight_planner/tools/simbrief_tools.py) | Typing & docstrings for tool schema generation, annotation-based `ToolContext` injection, and dependency injection for testing. |
 | **Scoped Session State & `{var?}` Templates** | [flight_planner/tools/simbrief_tools.py](flight_planner/tools/simbrief_tools.py), [flight_planner/sub_agents/weather_agent.py](flight_planner/sub_agents/weather_agent.py) | Using `user:simbrief_user_id` (user-scoped), `last_ofp` (cross-agent shared state), `temp:tool_audit` (invocation-scoped), and optional `{last_ofp?}` templates. |
 | **ADK Session Artifacts** | [flight_planner/tools/simbrief_tools.py](flight_planner/tools/simbrief_tools.py) (`download_ofp_artifact`) | Calling `await tool_context.save_artifact(filename, types.Part.from_bytes(...))` so PDFs, `.pln`, and `.txt` kneeboards appear in `adk web`'s Artifacts panel. |
-| **Agent Lifecycle Callbacks** | [flight_planner/callbacks.py](flight_planner/callbacks.py) | Using `before_tool_callback` and `after_tool_callback` for non-intrusive auditing (`return None` contract). |
+| **Agent Lifecycle Callbacks & Plugin** | [flight_planner/callbacks.py](flight_planner/callbacks.py), [flight_planner/observability/plugin.py](flight_planner/observability/plugin.py) | Using `before_tool_callback` / `after_tool_callback` and an app-wide `BasePlugin` (`ObservabilityPlugin`) for intent-vs-outcome auditing, custom OTel spans, and active PII redaction. |
+| **Structured JSON Logging, OTel & PII Redaction** | [flight_planner/observability/](flight_planner/observability/) | Emitting Cloud-Logging-compatible JSON with trace correlation (`logging.googleapis.com/trace`), custom OpenTelemetry spans, and active defense-in-depth PII scrubbing. |
 | **Human-in-the-Loop (HITL) Design** | [flight_planner/services/simbrief_client.py](flight_planner/services/simbrief_client.py), [flight_planner/tools/simbrief_tools.py](flight_planner/tools/simbrief_tools.py) | Turning SimBrief's browser-session write restriction into a clean tracked HITL flow (`build_dispatch_url` -> user clicks Generate -> `get_flight_by_static_id`). |
 | **Deterministic Rules vs. LLM Reasoning** | [flight_planner/planning.py](flight_planner/planning.py), [flight_planner/models.py](flight_planner/models.py) | Keeping Pydantic validation, FAA 1-2-3 math, VMC/IMC rules, and headwind math in pure unit-tested Python instead of prompting the LLM to guess. |
 | **Programmatic Runner (`InMemoryRunner`)** | [run_cli.py](run_cli.py) | Running an ADK `App` from your own Python script with event streaming and clean `await runner.close()` teardown. |
@@ -113,7 +114,12 @@ flightplanner/
 │   ├── models.py                              # Pydantic v2 domain models
 │   ├── storage.py                             # Local SQLite flight history store
 │   ├── planning.py                            # FAA 1-2-3, reserves, VMC/IMC, runways, kneeboard TXT
-│   ├── callbacks.py                           # ADK before/after tool audit callbacks
+│   ├── callbacks.py                           # ADK before/after tool PII-safe audit callbacks
+│   ├── observability/                         # Structured JSON logging, custom OTel spans, active PII redaction
+│   │   ├── redaction.py                       # Luhn CC, email, SSN, phone, API key, & pilot ID pseudonymizer
+│   │   ├── logging.py                         # Cloud Logging JSON formatter with OTel trace correlation
+│   │   ├── tracing.py                         # Custom OpenTelemetry spans & Cloud Trace export
+│   │   └── plugin.py                          # App-wide ADK `ObservabilityPlugin` (BasePlugin)
 │   ├── services/
 │   │   ├── simbrief_client.py                 # Async SimBrief JSON fetcher, URL builders, downloader
 │   │   └── weather_client.py                  # Async NOAA AWC, FAA D-ATIS, VATSIM ATIS client
@@ -398,6 +404,27 @@ gcloud run services proxy flightplanner-adk --region "${REGION}" --port 8080
 Then open **http://localhost:8080** in Chrome! *(For team browser access without running a local proxy, enable **Identity-Aware Proxy (IAP)** on the Cloud Run service in the GCP Console.)*
 
 > **Why `--session-affinity --max-instances 1`?** By default, ADK sessions and the SQLite flight history log live in the container's memory/`/tmp`. Pinning to 1 instance with session affinity keeps multi-turn chats consistent for personal use or classroom demos. To scale horizontally across multiple Cloud Run instances, pass `SESSION_SERVICE_URI` (e.g., Cloud SQL PostgreSQL) and `ARTIFACT_SERVICE_URI=gs://your-bucket`.
+
+---
+
+## Observability, Custom Tracing & Active PII Redaction
+
+Production agent observability is built directly into [flight_planner/observability/](flight_planner/observability/) and registered app-wide via `ObservabilityPlugin` on `App`:
+
+1. **Structured JSON Logging ([logging.py](flight_planner/observability/logging.py))**
+   - Replaces plain text logs with single-line, **Google Cloud Logging–compatible JSON** (`timestamp`, `severity`, `service`, `logger`, `event`, `message`, `fields`) written to `sys.stderr` (safe for both Cloud Run and stdio MCP).
+   - Automatically correlates every log record with the active OpenTelemetry span (`trace_id`, `span_id`, `logging.googleapis.com/trace`, `logging.googleapis.com/spanId`) so Cloud Logging and Cloud Trace link natively in the GCP Console.
+2. **Custom OpenTelemetry Span Instrumentation ([tracing.py](flight_planner/observability/tracing.py), [plugin.py](flight_planner/observability/plugin.py))**
+   - In addition to ADK's built-in telemetry, custom hierarchical spans instrument every layer with latency (`flight_planner.duration_ms`), token usage, intent-vs-outcome metadata, and error recording:
+     - `flight_planner.agent.<agent_name>` → `flight_planner.llm.call` and `flight_planner.tool.<tool_name>`
+     - `flight_planner.simbrief.fetch_ofp` / `flight_planner.simbrief.download_artifact`
+     - `flight_planner.weather.get_metar` / `get_atis` (with `atis.resolved_source`) / `evaluate_flight`
+     - `flight_planner.planning.compute_assumptions` and `flight_planner.mcp.<tool_name>`
+   - Exports to Google Cloud Trace automatically when `ADK_TRACE_TO_CLOUD=true` (enabled by default in Terraform).
+3. **Active Defense-in-Depth PII & Secret Redaction ([redaction.py](flight_planner/observability/redaction.py))**
+   - **Active ingress & prompt guard (`on_user_message_callback` + `before_model_callback`)**: Actively scrubs emails, US SSNs, Luhn-validated credit card numbers, phone numbers, IPv4 addresses, API keys / Bearer tokens, and URL query credentials from user messages and outbound LLM requests (emitting a `security.pii_redacted` JSON audit log and `security.pii_redacted=true` span attribute).
+   - **Log, trace, and audit-state scrubbing**: All structured JSON log messages/fields, OTel span attributes, and `temp:tool_audit` entries are scrubbed automatically; pilot identifiers (`simbrief_id`, `userid`) are deterministically pseudonymized (`[REDACTED_PILOT:<sha256-prefix>]`) for safe cross-trace correlation without leaking raw IDs.
+   - **Aviation-safe**: Preserves ICAO codes (`KORD`), VHF frequencies (`128.075`), METAR timestamps (`221851Z`), flight levels (`FL360`), and SimBrief route strings without false positives.
 
 ---
 

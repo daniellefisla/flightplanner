@@ -166,9 +166,26 @@ variable "adk_log_level" {
 }
 
 variable "enable_cloud_trace" {
-  description = "Enable ADK Cloud Trace telemetry (`--trace_to_cloud`)."
+  description = "Enable ADK & custom OpenTelemetry Cloud Trace telemetry (`--trace_to_cloud`)."
   type        = bool
-  default     = false
+  default     = true
+}
+
+variable "enable_pii_redaction" {
+  description = "Actively redact PII and secrets from user messages, LLM requests, structured JSON logs, and OpenTelemetry spans."
+  type        = bool
+  default     = true
+}
+
+variable "otel_capture_message_content" {
+  description = "OpenTelemetry GenAI content capture privacy mode ('NO_CONTENT', 'false', or 'true'). Defaults to 'NO_CONTENT' for privacy-by-default."
+  type        = string
+  default     = "NO_CONTENT"
+
+  validation {
+    condition     = contains(["NO_CONTENT", "false", "true"], var.otel_capture_message_content)
+    error_message = "otel_capture_message_content must be 'NO_CONTENT', 'false', or 'true'."
+  }
 }
 
 # ---------------------------------------------------------------------------

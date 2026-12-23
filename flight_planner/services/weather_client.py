@@ -30,6 +30,8 @@ from ..models import (
     TafReport,
     normalize_icao,
 )
+from ..observability.logging import log_event
+from ..observability.tracing import set_safe_span_attributes, start_custom_span
 from ..planning import (
     classify_flight_category,
     compute_ceiling_ft,
@@ -38,7 +40,7 @@ from ..planning import (
     recommend_runway_from_wind,
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flight_planner.services.weather_client")
 
 
 def _parse_visibility_sm(raw: Any) -> float | None:
@@ -175,63 +177,69 @@ class AviationWeatherClient:
         if not normalized:
             return []
 
-        payload = await self._get_json(
-            f"{AWC_BASE_URL}/metar",
-            params={"ids": ",".join(normalized), "format": "json"},
-        )
-        if not isinstance(payload, list):
-            return []
-
-        reports: list[MetarReport] = []
-        for item in payload:
-            if not isinstance(item, dict):
-                continue
-            icao = str(item.get("icaoId") or item.get("stationId") or "").upper()
-            raw_text = str(item.get("rawOb") or item.get("raw_text") or "").strip()
-            clouds = _parse_clouds(item.get("clouds"))
-            ceiling_ft = compute_ceiling_ft(clouds)
-            vis_raw = str(item.get("visib") or "")
-            vis_sm = _parse_visibility_sm(item.get("visib"))
-
-            # NOAA AWC API returns `altim` in hPa (millibars, e.g. 1018.3) or inHg (e.g. 30.12).
-            altim_val = _safe_float(item.get("altim"))
-            altim_inhg: float | None = None
-            if altim_val is not None:
-                altim_inhg = round(altim_val * 0.02953, 2) if altim_val > 100 else round(altim_val, 2)
-
-            wdir_raw = item.get("wdir")
-            wdir: int | str | None
-            if isinstance(wdir_raw, str) and wdir_raw.upper() == "VRB":
-                wdir = "VRB"
-            else:
-                wdir = _safe_int(wdir_raw)
-
-            flt_cat = str(
-                item.get("fltCat") or item.get("flightCategory") or ""
-            ).strip().upper()
-            if not flt_cat:
-                flt_cat = classify_flight_category(ceiling_ft, vis_sm)
-
-            reports.append(
-                MetarReport(
-                    icao=icao,
-                    raw_text=raw_text,
-                    observation_time=str(item.get("reportTime") or item.get("obsTime") or ""),
-                    flight_category=flt_cat,
-                    temp_c=_safe_float(item.get("temp")),
-                    dewpoint_c=_safe_float(item.get("dewp")),
-                    wind_dir_deg=wdir,
-                    wind_speed_kt=_safe_int(item.get("wspd")),
-                    wind_gust_kt=_safe_int(item.get("wgst")),
-                    visibility_sm=vis_sm,
-                    visibility_raw=vis_raw,
-                    altimeter_inhg=altim_inhg,
-                    ceiling_ft_agl=ceiling_ft,
-                    clouds=clouds,
-                    wx_string=str(item.get("wxString") or ""),
-                )
+        with start_custom_span(
+            "flight_planner.weather.get_metar",
+            attributes={"weather.icaos": normalized},
+        ) as span:
+            payload = await self._get_json(
+                f"{AWC_BASE_URL}/metar",
+                params={"ids": ",".join(normalized), "format": "json"},
             )
-        return reports
+            if not isinstance(payload, list):
+                span.set_attribute("weather.metar_count", 0)
+                return []
+
+            reports: list[MetarReport] = []
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                icao = str(item.get("icaoId") or item.get("stationId") or "").upper()
+                raw_text = str(item.get("rawOb") or item.get("raw_text") or "").strip()
+                clouds = _parse_clouds(item.get("clouds"))
+                ceiling_ft = compute_ceiling_ft(clouds)
+                vis_raw = str(item.get("visib") or "")
+                vis_sm = _parse_visibility_sm(item.get("visib"))
+
+                # NOAA AWC API returns `altim` in hPa (millibars, e.g. 1018.3) or inHg (e.g. 30.12).
+                altim_val = _safe_float(item.get("altim"))
+                altim_inhg: float | None = None
+                if altim_val is not None:
+                    altim_inhg = round(altim_val * 0.02953, 2) if altim_val > 100 else round(altim_val, 2)
+
+                wdir_raw = item.get("wdir")
+                wdir: int | str | None
+                if isinstance(wdir_raw, str) and wdir_raw.upper() == "VRB":
+                    wdir = "VRB"
+                else:
+                    wdir = _safe_int(wdir_raw)
+
+                flt_cat = str(
+                    item.get("fltCat") or item.get("flightCategory") or ""
+                ).strip().upper()
+                if not flt_cat:
+                    flt_cat = classify_flight_category(ceiling_ft, vis_sm)
+
+                reports.append(
+                    MetarReport(
+                        icao=icao,
+                        raw_text=raw_text,
+                        observation_time=str(item.get("reportTime") or item.get("obsTime") or ""),
+                        flight_category=flt_cat,
+                        temp_c=_safe_float(item.get("temp")),
+                        dewpoint_c=_safe_float(item.get("dewp")),
+                        wind_dir_deg=wdir,
+                        wind_speed_kt=_safe_int(item.get("wspd")),
+                        wind_gust_kt=_safe_int(item.get("wgst")),
+                        visibility_sm=vis_sm,
+                        visibility_raw=vis_raw,
+                        altimeter_inhg=altim_inhg,
+                        ceiling_ft_agl=ceiling_ft,
+                        clouds=clouds,
+                        wx_string=str(item.get("wxString") or ""),
+                    )
+                )
+            span.set_attribute("weather.metar_count", len(reports))
+            return reports
 
     async def get_taf(self, icao_codes: list[str]) -> list[TafReport]:
         """Fetch live TAF terminal forecasts from NOAA Aviation Weather Center."""
@@ -356,7 +364,13 @@ class AviationWeatherClient:
                 params={"format": "json"},
             )
         except httpx.HTTPError as exc:
-            logger.warning("Failed to fetch SIGMETs from NOAA AWC: %s", exc)
+            log_event(
+                logger,
+                logging.WARNING,
+                "weather.sigmet_fetch_error",
+                "Failed to fetch SIGMETs from NOAA AWC.",
+                error=str(exc),
+            )
             return []
         if not isinstance(payload, list):
             return []
@@ -379,7 +393,14 @@ class AviationWeatherClient:
         try:
             payload = await self._get_json(f"{DATIS_BASE_URL}/{icao}")
         except httpx.HTTPError as exc:
-            logger.debug("FAA D-ATIS unavailable for %s: %s", icao, exc)
+            log_event(
+                logger,
+                logging.DEBUG,
+                "weather.datis_unavailable",
+                f"FAA D-ATIS unavailable for {icao}.",
+                icao=icao,
+                error=str(exc),
+            )
             return []
 
         if not isinstance(payload, list):
@@ -406,7 +427,14 @@ class AviationWeatherClient:
         try:
             payload = await self._get_json(VATSIM_ATIS_URL)
         except httpx.HTTPError as exc:
-            logger.debug("VATSIM ATIS feed unavailable: %s", exc)
+            log_event(
+                logger,
+                logging.DEBUG,
+                "weather.vatsim_unavailable",
+                "VATSIM ATIS feed unavailable.",
+                icao=icao,
+                error=str(exc),
+            )
             return []
 
         if not isinstance(payload, list):
@@ -454,31 +482,66 @@ class AviationWeatherClient:
         """
         icao = normalize_icao(icao_code)
 
-        datis = await self.get_datis(icao)
-        if datis:
-            return datis
+        with start_custom_span(
+            "flight_planner.weather.get_atis",
+            attributes={"weather.icao": icao},
+        ) as span:
+            datis = await self.get_datis(icao)
+            if datis:
+                span.set_attribute("atis.resolved_source", "faa_datis")
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "weather.atis_resolved",
+                    f"Resolved FAA D-ATIS for {icao}.",
+                    span=span,
+                    icao=icao,
+                    source="faa_datis",
+                )
+                return datis
 
-        vatsim = await self.get_vatsim_atis(icao)
-        if vatsim:
-            return vatsim
+            vatsim = await self.get_vatsim_atis(icao)
+            if vatsim:
+                span.set_attribute("atis.resolved_source", "vatsim_atis")
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "weather.atis_resolved",
+                    f"Resolved VATSIM ATIS for {icao}.",
+                    span=span,
+                    icao=icao,
+                    source="vatsim_atis",
+                )
+                return vatsim
 
-        metars = await self.get_metar([icao])
-        if metars:
-            m = metars[0]
-            return [
-                AtisBroadcast(
+            metars = await self.get_metar([icao])
+            if metars:
+                m = metars[0]
+                span.set_attribute("atis.resolved_source", "metar_fallback")
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "weather.atis_resolved",
+                    f"Fell back to NOAA METAR for {icao} ATIS.",
+                    span=span,
                     icao=icao,
                     source="metar_fallback",
-                    broadcast_type="metar",
-                    text=m.raw_text,
-                    note=(
-                        f"No FAA D-ATIS or active VATSIM ATIS available for {icao}; "
-                        "falling back to live NOAA METAR observation."
-                    ),
                 )
-            ]
+                return [
+                    AtisBroadcast(
+                        icao=icao,
+                        source="metar_fallback",
+                        broadcast_type="metar",
+                        text=m.raw_text,
+                        note=(
+                            f"No FAA D-ATIS or active VATSIM ATIS available for {icao}; "
+                            "falling back to live NOAA METAR observation."
+                        ),
+                    )
+                ]
 
-        return []
+            span.set_attribute("atis.resolved_source", "none")
+            return []
 
     async def cross_check_simbrief_weather(
         self,
@@ -538,67 +601,82 @@ class AviationWeatherClient:
         dest = normalize_icao(destination_icao)
         rules = "VFR" if flight_rules.strip().upper() == "VFR" else "IFR"
 
-        metars = await self.get_metar([orig, dest])
-        tafs = await self.get_taf([orig, dest])
-        metar_map = {m.icao: m for m in metars}
-        taf_map = {t.icao: t for t in tafs}
+        with start_custom_span(
+            "flight_planner.weather.evaluate_flight",
+            attributes={
+                "flight.origin": orig,
+                "flight.destination": dest,
+                "flight.rules": rules,
+            },
+        ) as span:
+            metars = await self.get_metar([orig, dest])
+            tafs = await self.get_taf([orig, dest])
+            metar_map = {m.icao: m for m in metars}
+            taf_map = {t.icao: t for t in tafs}
 
-        orig_metar = metar_map.get(orig)
-        dest_metar = metar_map.get(dest)
-        orig_taf = taf_map.get(orig)
-        dest_taf = taf_map.get(dest)
+            orig_metar = metar_map.get(orig)
+            dest_metar = metar_map.get(dest)
+            orig_taf = taf_map.get(orig)
+            dest_taf = taf_map.get(dest)
 
-        orig_atis = await self.get_best_atis(orig)
-        dest_atis = await self.get_best_atis(dest)
+            orig_atis = await self.get_best_atis(orig)
+            dest_atis = await self.get_best_atis(dest)
 
-        orig_airport = await self.get_airport_info(orig)
-        dest_airport = await self.get_airport_info(dest)
+            orig_airport = await self.get_airport_info(orig)
+            dest_airport = await self.get_airport_info(dest)
 
-        orig_rwy_rec = recommend_runway_from_wind(
-            orig_airport["runway_ends"] if orig_airport else [],
-            orig_metar.wind_dir_deg if orig_metar else None,
-            orig_metar.wind_speed_kt if orig_metar else None,
-        )
-        dest_rwy_rec = recommend_runway_from_wind(
-            dest_airport["runway_ends"] if dest_airport else [],
-            dest_metar.wind_dir_deg if dest_metar else None,
-            dest_metar.wind_speed_kt if dest_metar else None,
-        )
-
-        altn_required, altn_reason = evaluate_faa_123_rule(dest_metar, dest_taf)
-        vfr_eval = evaluate_vfr_feasibility(orig_metar, dest_metar)
-
-        simbrief_cross_check: dict[str, Any] = {}
-        if simbrief_orig_metar:
-            simbrief_cross_check["origin"] = await self.cross_check_simbrief_weather(
-                orig, simbrief_orig_metar
+            orig_rwy_rec = recommend_runway_from_wind(
+                orig_airport["runway_ends"] if orig_airport else [],
+                orig_metar.wind_dir_deg if orig_metar else None,
+                orig_metar.wind_speed_kt if orig_metar else None,
             )
-        if simbrief_dest_metar:
-            simbrief_cross_check["destination"] = await self.cross_check_simbrief_weather(
-                dest, simbrief_dest_metar
+            dest_rwy_rec = recommend_runway_from_wind(
+                dest_airport["runway_ends"] if dest_airport else [],
+                dest_metar.wind_dir_deg if dest_metar else None,
+                dest_metar.wind_speed_kt if dest_metar else None,
             )
 
-        return {
-            "origin": {
-                "icao": orig,
-                "metar": orig_metar.model_dump() if orig_metar else None,
-                "taf": orig_taf.model_dump() if orig_taf else None,
-                "atis": [a.model_dump() for a in orig_atis],
-                "runway_recommendation": orig_rwy_rec,
-            },
-            "destination": {
-                "icao": dest,
-                "metar": dest_metar.model_dump() if dest_metar else None,
-                "taf": dest_taf.model_dump() if dest_taf else None,
-                "atis": [a.model_dump() for a in dest_atis],
-                "runway_recommendation": dest_rwy_rec,
-            },
-            "requested_flight_rules": rules,
-            "vfr_evaluation": vfr_eval,
-            "ifr_alternate_evaluation": {
-                "alternate_required": altn_required,
-                "reason": altn_reason,
-            },
-            "simbrief_cross_check": simbrief_cross_check,
-            "disclaimer": SIM_ONLY_DISCLAIMER,
-        }
+            altn_required, altn_reason = evaluate_faa_123_rule(dest_metar, dest_taf)
+            vfr_eval = evaluate_vfr_feasibility(orig_metar, dest_metar)
+
+            simbrief_cross_check: dict[str, Any] = {}
+            if simbrief_orig_metar:
+                simbrief_cross_check["origin"] = await self.cross_check_simbrief_weather(
+                    orig, simbrief_orig_metar
+                )
+            if simbrief_dest_metar:
+                simbrief_cross_check["destination"] = await self.cross_check_simbrief_weather(
+                    dest, simbrief_dest_metar
+                )
+
+            set_safe_span_attributes(
+                span,
+                {
+                    "weather.vfr_status": str(vfr_eval.get("status", "")),
+                    "weather.alternate_required": altn_required,
+                },
+            )
+            return {
+                "origin": {
+                    "icao": orig,
+                    "metar": orig_metar.model_dump() if orig_metar else None,
+                    "taf": orig_taf.model_dump() if orig_taf else None,
+                    "atis": [a.model_dump() for a in orig_atis],
+                    "runway_recommendation": orig_rwy_rec,
+                },
+                "destination": {
+                    "icao": dest,
+                    "metar": dest_metar.model_dump() if dest_metar else None,
+                    "taf": dest_taf.model_dump() if dest_taf else None,
+                    "atis": [a.model_dump() for a in dest_atis],
+                    "runway_recommendation": dest_rwy_rec,
+                },
+                "requested_flight_rules": rules,
+                "vfr_evaluation": vfr_eval,
+                "ifr_alternate_evaluation": {
+                    "alternate_required": altn_required,
+                    "reason": altn_reason,
+                },
+                "simbrief_cross_check": simbrief_cross_check,
+                "disclaimer": SIM_ONLY_DISCLAIMER,
+            }

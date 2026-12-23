@@ -35,6 +35,7 @@ from ..config import (
     get_history_db_path,
 )
 from ..models import FlightPlanRequest, SimBriefOFP
+from ..observability.logging import log_event
 from ..planning import compute_flight_assumptions, render_kneeboard_txt
 from ..services.simbrief_client import (
     SimBriefClient,
@@ -45,7 +46,7 @@ from ..services.simbrief_client import (
 )
 from ..storage import FlightHistoryStore
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flight_planner.tools.simbrief_tools")
 
 # Injectable runtime dependencies (overridable in tests via `configure_tool_dependencies`).
 _simbrief_client: SimBriefClient | None = None
@@ -301,10 +302,13 @@ async def get_flight_by_static_id(
                 "disclaimer": SIM_ONLY_DISCLAIMER,
             }
         except Exception as exc:
-            logger.info(
-                "Live fetch for static_id=%s failed (%s); checking local SQLite cache.",
-                target_static_id,
-                exc,
+            log_event(
+                logger,
+                logging.INFO,
+                "simbrief.static_id_cache_fallback",
+                "Live fetch for static_id failed; checking local SQLite cache.",
+                static_id=target_static_id,
+                error=str(exc),
             )
 
     cached_payload = store.get_cached_ofp_payload(target_static_id)
@@ -332,7 +336,14 @@ async def get_flight_by_static_id(
                 "disclaimer": SIM_ONLY_DISCLAIMER,
             }
         except Exception as exc:
-            logger.warning("Failed to deserialize cached OFP: %s", exc)
+            log_event(
+                logger,
+                logging.WARNING,
+                "simbrief.cache_deserialize_error",
+                "Failed to deserialize cached OFP payload.",
+                static_id=target_static_id,
+                error=str(exc),
+            )
 
     return {
         "status": "not_found",
@@ -829,7 +840,14 @@ async def download_ofp_artifact(
         part = types.Part.from_bytes(data=content_bytes, mime_type=mime_type)
         artifact_version = await tool_context.save_artifact(filename, part)
     except Exception as exc:
-        logger.debug("Skipping ADK artifact save (artifact service unavailable): %s", exc)
+        log_event(
+            logger,
+            logging.DEBUG,
+            "adk.artifact_save_skipped",
+            "Skipping ADK artifact save because artifact service is unavailable.",
+            filename=filename,
+            error=str(exc),
+        )
 
     return {
         "status": "success",

@@ -76,6 +76,16 @@ resource "google_cloud_run_v2_service" "flightplanner" {
         value = var.enable_cloud_trace ? "true" : "false"
       }
 
+      env {
+        name  = "PII_REDACT_LLM_INPUTS"
+        value = var.enable_pii_redaction ? "true" : "false"
+      }
+
+      env {
+        name  = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
+        value = var.otel_capture_message_content
+      }
+
       # Vertex AI project & location (when use_vertex_ai = true)
       dynamic "env" {
         for_each = var.use_vertex_ai ? [1] : []

@@ -22,20 +22,19 @@ import logging
 import sys
 from typing import Any
 
-# Configure logging strictly to stderr BEFORE importing/running stdio MCP server.
-logging.basicConfig(
-    level=logging.WARNING,
-    stream=sys.stderr,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
-
 try:
     from mcp.server.mcpserver import MCPServer as _McpServerClass
 except ImportError:  # pragma: no cover - compatibility with mcp 1.x
     from mcp.server.fastmcp import FastMCP as _McpServerClass  # type: ignore[no-redef]
 
 from flight_planner.config import SIM_ONLY_DISCLAIMER
+from flight_planner.observability.logging import configure_structured_logging, log_event
+from flight_planner.observability.tracing import start_custom_span
 from flight_planner.services.weather_client import AviationWeatherClient
+
+# Structured JSON logging strictly to stderr (stdout carries stdio MCP JSON-RPC frames)
+configure_structured_logging(level="WARNING", stream=sys.stderr, force=True)
+logger = logging.getLogger("flight_planner.mcp_servers.aviation_weather")
 
 mcp = _McpServerClass(
     name="aviation-weather-atis",
@@ -62,13 +61,23 @@ async def get_live_metar(icao_codes: str) -> dict[str, Any]:
         ceiling, visibility, altimeter, temperature, raw METAR text).
     """
     codes = [c.strip() for c in icao_codes.split(",") if c.strip()]
-    reports = await _client.get_metar(codes)
-    return {
-        "requested": codes,
-        "count": len(reports),
-        "metars": [r.model_dump() for r in reports],
-        "disclaimer": SIM_ONLY_DISCLAIMER,
-    }
+    with start_custom_span("flight_planner.mcp.get_live_metar", attributes={"mcp.icaos": codes}) as span:
+        reports = await _client.get_metar(codes)
+        log_event(
+            logger,
+            logging.INFO,
+            "mcp.tool_call",
+            "MCP get_live_metar completed.",
+            span=span,
+            tool="get_live_metar",
+            count=len(reports),
+        )
+        return {
+            "requested": codes,
+            "count": len(reports),
+            "metars": [r.model_dump() for r in reports],
+            "disclaimer": SIM_ONLY_DISCLAIMER,
+        }
 
 
 @mcp.tool()
@@ -82,13 +91,23 @@ async def get_live_taf(icao_codes: str) -> dict[str, Any]:
         Dictionary containing decoded TAF forecast periods and raw TAF text.
     """
     codes = [c.strip() for c in icao_codes.split(",") if c.strip()]
-    reports = await _client.get_taf(codes)
-    return {
-        "requested": codes,
-        "count": len(reports),
-        "tafs": [r.model_dump() for r in reports],
-        "disclaimer": SIM_ONLY_DISCLAIMER,
-    }
+    with start_custom_span("flight_planner.mcp.get_live_taf", attributes={"mcp.icaos": codes}) as span:
+        reports = await _client.get_taf(codes)
+        log_event(
+            logger,
+            logging.INFO,
+            "mcp.tool_call",
+            "MCP get_live_taf completed.",
+            span=span,
+            tool="get_live_taf",
+            count=len(reports),
+        )
+        return {
+            "requested": codes,
+            "count": len(reports),
+            "tafs": [r.model_dump() for r in reports],
+            "disclaimer": SIM_ONLY_DISCLAIMER,
+        }
 
 
 @mcp.tool()
@@ -102,13 +121,23 @@ async def get_live_atis(icao_code: str) -> dict[str, Any]:
         Dictionary with active ATIS broadcasts, their source ('faa_datis',
         'vatsim_atis', or 'metar_fallback'), phonetic code letter, and full text.
     """
-    broadcasts = await _client.get_best_atis(icao_code)
-    return {
-        "icao": icao_code.strip().upper(),
-        "count": len(broadcasts),
-        "broadcasts": [b.model_dump() for b in broadcasts],
-        "disclaimer": SIM_ONLY_DISCLAIMER,
-    }
+    with start_custom_span("flight_planner.mcp.get_live_atis", attributes={"mcp.icao": icao_code}) as span:
+        broadcasts = await _client.get_best_atis(icao_code)
+        log_event(
+            logger,
+            logging.INFO,
+            "mcp.tool_call",
+            "MCP get_live_atis completed.",
+            span=span,
+            tool="get_live_atis",
+            count=len(broadcasts),
+        )
+        return {
+            "icao": icao_code.strip().upper(),
+            "count": len(broadcasts),
+            "broadcasts": [b.model_dump() for b in broadcasts],
+            "disclaimer": SIM_ONLY_DISCLAIMER,
+        }
 
 
 @mcp.tool()
@@ -122,16 +151,30 @@ async def get_airport_and_hazards(icao_code: str, distance_nm: int = 100) -> dic
     Returns:
         Dictionary with airport runway/elevation metadata, nearby PIREPs, and active SIGMETs.
     """
-    airport = await _client.get_airport_info(icao_code)
-    pireps = await _client.get_pireps(icao_code, distance_nm=distance_nm)
-    sigmets = await _client.get_sigmets()
-    return {
-        "icao": icao_code.strip().upper(),
-        "airport": airport,
-        "nearby_pireps": pireps,
-        "active_sigmets": sigmets,
-        "disclaimer": SIM_ONLY_DISCLAIMER,
-    }
+    with start_custom_span(
+        "flight_planner.mcp.get_airport_and_hazards",
+        attributes={"mcp.icao": icao_code, "mcp.distance_nm": distance_nm},
+    ) as span:
+        airport = await _client.get_airport_info(icao_code)
+        pireps = await _client.get_pireps(icao_code, distance_nm=distance_nm)
+        sigmets = await _client.get_sigmets()
+        log_event(
+            logger,
+            logging.INFO,
+            "mcp.tool_call",
+            "MCP get_airport_and_hazards completed.",
+            span=span,
+            tool="get_airport_and_hazards",
+            pirep_count=len(pireps),
+            sigmet_count=len(sigmets),
+        )
+        return {
+            "icao": icao_code.strip().upper(),
+            "airport": airport,
+            "nearby_pireps": pireps,
+            "active_sigmets": sigmets,
+            "disclaimer": SIM_ONLY_DISCLAIMER,
+        }
 
 
 @mcp.tool()
@@ -148,7 +191,11 @@ async def cross_check_simbrief_weather(
         Comparison showing whether SimBrief's weather still matches live conditions,
         plus any wind/altimeter discrepancies and live ATIS text.
     """
-    return await _client.cross_check_simbrief_weather(icao_code, simbrief_metar)
+    with start_custom_span(
+        "flight_planner.mcp.cross_check_simbrief_weather",
+        attributes={"mcp.icao": icao_code},
+    ):
+        return await _client.cross_check_simbrief_weather(icao_code, simbrief_metar)
 
 
 @mcp.tool()
@@ -176,13 +223,21 @@ async def evaluate_flight_weather(
         Structured weather briefing, runway recommendations, VFR feasibility,
         FAA 1-2-3 alternate determination, and SimBrief weather discrepancies.
     """
-    return await _client.evaluate_flight_weather(
-        origin_icao=origin_icao,
-        destination_icao=destination_icao,
-        flight_rules=flight_rules,
-        simbrief_orig_metar=simbrief_orig_metar,
-        simbrief_dest_metar=simbrief_dest_metar,
-    )
+    with start_custom_span(
+        "flight_planner.mcp.evaluate_flight_weather",
+        attributes={
+            "mcp.origin": origin_icao,
+            "mcp.destination": destination_icao,
+            "mcp.flight_rules": flight_rules,
+        },
+    ):
+        return await _client.evaluate_flight_weather(
+            origin_icao=origin_icao,
+            destination_icao=destination_icao,
+            flight_rules=flight_rules,
+            simbrief_orig_metar=simbrief_orig_metar,
+            simbrief_dest_metar=simbrief_dest_metar,
+        )
 
 
 def main() -> None:

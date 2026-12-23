@@ -12,6 +12,7 @@ Key SimBrief API architecture notes (see `idea.md`):
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -37,7 +38,12 @@ from ..models import (
     TimeBreakdown,
     WeightBreakdown,
 )
+from ..observability.logging import log_event
+from ..observability.redaction import pseudonymize_identifier
+from ..observability.tracing import set_safe_span_attributes, start_custom_span
 from ..planning import format_seconds_hm
+
+logger = logging.getLogger("flight_planner.services.simbrief_client")
 
 
 class SimBriefError(RuntimeError):
@@ -397,48 +403,92 @@ class SimBriefClient:
             )
 
         params: dict[str, str] = {"json": "1"}
-        if cleaned_id.isdigit():
-            params["userid"] = cleaned_id
-        else:
-            params["username"] = cleaned_id
+        id_type = "userid" if cleaned_id.isdigit() else "username"
+        params[id_type] = cleaned_id
 
         if static_id and static_id.strip():
             params["static_id"] = static_id.strip()
 
-        async with self._make_client() as client:
-            response = await client.get(SIMBRIEF_FETCH_URL, params=params)
-            if response.status_code >= 400:
-                # SimBrief sometimes returns HTTP 400 with a JSON `fetch.status` message.
+        pilot_hash = pseudonymize_identifier(cleaned_id)
+        with start_custom_span(
+            "flight_planner.simbrief.fetch_ofp",
+            attributes={
+                "simbrief.id_type": id_type,
+                "simbrief.pilot_ref": pilot_hash,
+                "simbrief.has_static_id": bool(static_id and static_id.strip()),
+            },
+        ) as span:
+            async with self._make_client() as client:
+                response = await client.get(SIMBRIEF_FETCH_URL, params=params)
+                span.set_attribute("http.status_code", response.status_code)
+                if response.status_code >= 400:
+                    # SimBrief sometimes returns HTTP 400 with a JSON `fetch.status` message.
+                    try:
+                        err_json = response.json()
+                        err_msg = _as_str(err_json.get("fetch", {}).get("status"))
+                        if err_msg:
+                            raise SimBriefError(f"SimBrief API error: {err_msg}")
+                    except ValueError:
+                        pass
+                    raise SimBriefError(
+                        f"SimBrief request failed with HTTP {response.status_code}."
+                    )
+
                 try:
-                    err_json = response.json()
-                    err_msg = _as_str(err_json.get("fetch", {}).get("status"))
-                    if err_msg:
-                        raise SimBriefError(f"SimBrief API error: {err_msg}")
-                except ValueError:
-                    pass
-                raise SimBriefError(
-                    f"SimBrief request failed with HTTP {response.status_code}."
-                )
+                    payload = response.json()
+                except ValueError as exc:
+                    raise SimBriefError("SimBrief returned non-JSON content.") from exc
 
-            try:
-                payload = response.json()
-            except ValueError as exc:
-                raise SimBriefError("SimBrief returned non-JSON content.") from exc
+            if not isinstance(payload, dict):
+                raise SimBriefError("Unexpected SimBrief response format.")
 
-        if not isinstance(payload, dict):
-            raise SimBriefError("Unexpected SimBrief response format.")
-
-        ofp = parse_simbrief_ofp(payload, simbrief_user_id=cleaned_id)
-        return ofp, payload
+            ofp = parse_simbrief_ofp(payload, simbrief_user_id=cleaned_id)
+            set_safe_span_attributes(
+                span,
+                {
+                    "ofp.origin": ofp.origin.icao_code,
+                    "ofp.destination": ofp.destination.icao_code,
+                    "ofp.aircraft": ofp.aircraft_icao,
+                    "ofp.flight_rules": ofp.flight_rules,
+                },
+            )
+            log_event(
+                logger,
+                logging.INFO,
+                "simbrief.fetch_ofp",
+                "Fetched SimBrief OFP.",
+                span=span,
+                pilot_ref=pilot_hash,
+                origin=ofp.origin.icao_code,
+                destination=ofp.destination.icao_code,
+                aircraft=ofp.aircraft_icao,
+                static_id=ofp.static_id,
+            )
+            return ofp, payload
 
     async def download_binary(self, url: str) -> bytes:
         """Download a binary file (PDF or MSFS `.pln`) from SimBrief."""
         if not url.startswith(("http://", "https://")):
             raise SimBriefError(f"Invalid download URL: {url}")
-        async with self._make_client() as client:
-            response = await client.get(url)
-            if response.status_code >= 400:
-                raise SimBriefError(
-                    f"Failed to download artifact from SimBrief (HTTP {response.status_code})."
+        with start_custom_span(
+            "flight_planner.simbrief.download_artifact",
+            attributes={"simbrief.artifact_url": url},
+        ) as span:
+            async with self._make_client() as client:
+                response = await client.get(url)
+                span.set_attribute("http.status_code", response.status_code)
+                if response.status_code >= 400:
+                    raise SimBriefError(
+                        f"Failed to download artifact from SimBrief (HTTP {response.status_code})."
+                    )
+                span.set_attribute("artifact.bytes", len(response.content))
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "simbrief.download_artifact",
+                    "Downloaded binary artifact from SimBrief.",
+                    span=span,
+                    bytes_downloaded=len(response.content),
+                    http_status=response.status_code,
                 )
-            return response.content
+                return response.content

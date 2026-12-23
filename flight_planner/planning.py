@@ -21,6 +21,7 @@ from .models import (
     TafReport,
     normalize_icao,
 )
+from .observability.tracing import set_safe_span_attributes, start_custom_span
 
 # Common General Aviation / light aircraft ICAO codes used in MSFS2024
 GA_AIRCRAFT_TYPES: frozenset[str] = frozenset(
@@ -310,86 +311,103 @@ def compute_flight_assumptions(
     is_ga = acft in GA_AIRCRAFT_TYPES
     notes: list[str] = [SIM_ONLY_DISCLAIMER]
 
-    if rules == "VFR":
-        sb_code: Literal["i", "v"] = "v"
-        alt_req = False
-        alt_why = "VFR flights do not require a filed alternate airport."
-        suggested_altn = normalize_icao(alternate) if alternate else None
-        resv = reserve_rule or ("45" if night_vfr else "30")
-        resv_why = (
-            "FAA 14 CFR 91.151 Night VFR minimum reserve (45 minutes)."
-            if resv == "45"
-            else "FAA 14 CFR 91.151 Day VFR minimum reserve (30 minutes)."
-        )
-        cont = contingency_pct if contingency_pct is not None else "0"
-        rec_route = (route or "").strip().upper() or "DCT"
-        rec_alt = (cruising_altitude or "").strip().upper() or ("5500" if is_ga else "7500")
-        notes.append(
-            "SimBrief VFR tip: SimBrief's routing engine is primarily IFR-oriented; "
-            "using `route=DCT` (or simple VOR/visual waypoints) works cleanly for VFR."
-        )
-        notes.append(
-            "Verify VMC at both departure and destination before departing VFR, "
-            "and use hemispheric VFR altitudes (eastbound odd + 500 ft, westbound even + 500 ft)."
-        )
-    else:
-        sb_code = "i"
-        alt_req = True if alternate_required is None else alternate_required
-        alt_why = (
-            alternate_reason
-            or "FAA 1-2-3 rule (14 CFR 91.169): IFR alternate recommended unless destination "
-            "TAF is >= 2,000 ft ceiling and >= 3 SM visibility within +/-1 hr of ETA."
-        )
-        if alternate:
-            suggested_altn = normalize_icao(alternate)
-        elif alt_req:
-            suggested_altn = DEFAULT_NEARBY_ALTERNATES.get(dest)
-            if suggested_altn == orig:
-                suggested_altn = None
-            if suggested_altn is None:
-                notes.append(
-                    f"Leave `altn` blank in SimBrief to let SimBrief auto-select the best "
-                    f"nearby IFR alternate for {dest}."
-                )
-        else:
-            suggested_altn = None
-
-        resv = reserve_rule or "45"
-        resv_why = (
-            "FAA 14 CFR 91.167 IFR fuel reserve (45 minutes at normal cruise)."
-            if resv == "45"
-            else f"Custom SimBrief reserve policy `{resv}`."
-        )
-        cont = contingency_pct if contingency_pct is not None else "5"
-        rec_route = (route or "").strip().upper() or "AUTO"
-        if cruising_altitude and cruising_altitude.strip():
-            rec_alt = cruising_altitude.strip().upper()
-        elif is_ga:
-            rec_alt = "9000"
-        else:
-            rec_alt = "AUTO"
-        if rec_route == "AUTO":
-            notes.append(
-                "Leaving route blank lets SimBrief pick the current AIRAC preferred IFR route."
+    with start_custom_span(
+        "flight_planner.planning.compute_assumptions",
+        attributes={
+            "flight.origin": orig,
+            "flight.destination": dest,
+            "flight.aircraft": acft,
+            "flight.rules": rules,
+        },
+    ) as span:
+        if rules == "VFR":
+            sb_code: Literal["i", "v"] = "v"
+            alt_req = False
+            alt_why = "VFR flights do not require a filed alternate airport."
+            suggested_altn = normalize_icao(alternate) if alternate else None
+            resv = reserve_rule or ("45" if night_vfr else "30")
+            resv_why = (
+                "FAA 14 CFR 91.151 Night VFR minimum reserve (45 minutes)."
+                if resv == "45"
+                else "FAA 14 CFR 91.151 Day VFR minimum reserve (30 minutes)."
             )
+            cont = contingency_pct if contingency_pct is not None else "0"
+            rec_route = (route or "").strip().upper() or "DCT"
+            rec_alt = (cruising_altitude or "").strip().upper() or ("5500" if is_ga else "7500")
+            notes.append(
+                "SimBrief VFR tip: SimBrief's routing engine is primarily IFR-oriented; "
+                "using `route=DCT` (or simple VOR/visual waypoints) works cleanly for VFR."
+            )
+            notes.append(
+                "Verify VMC at both departure and destination before departing VFR, "
+                "and use hemispheric VFR altitudes (eastbound odd + 500 ft, westbound even + 500 ft)."
+            )
+        else:
+            sb_code = "i"
+            alt_req = True if alternate_required is None else alternate_required
+            alt_why = (
+                alternate_reason
+                or "FAA 1-2-3 rule (14 CFR 91.169): IFR alternate recommended unless destination "
+                "TAF is >= 2,000 ft ceiling and >= 3 SM visibility within +/-1 hr of ETA."
+            )
+            if alternate:
+                suggested_altn = normalize_icao(alternate)
+            elif alt_req:
+                suggested_altn = DEFAULT_NEARBY_ALTERNATES.get(dest)
+                if suggested_altn == orig:
+                    suggested_altn = None
+                if suggested_altn is None:
+                    notes.append(
+                        f"Leave `altn` blank in SimBrief to let SimBrief auto-select the best "
+                        f"nearby IFR alternate for {dest}."
+                    )
+            else:
+                suggested_altn = None
 
-    return FlightAssumptions(
-        origin=orig,
-        destination=dest,
-        aircraft_type=acft,
-        flight_rules=rules,
-        simbrief_flightrules_code=sb_code,
-        alternate_required=alt_req,
-        alternate_reason=alt_why,
-        suggested_alternate=suggested_altn,
-        reserve_rule=resv,
-        reserve_explanation=resv_why,
-        contingency_pct=cont,
-        added_fuel=added_fuel,
-        recommended_route=rec_route,
-        recommended_altitude=rec_alt,
-        notes=notes,
-    )
+            resv = reserve_rule or "45"
+            resv_why = (
+                "FAA 14 CFR 91.167 IFR fuel reserve (45 minutes at normal cruise)."
+                if resv == "45"
+                else f"Custom SimBrief reserve policy `{resv}`."
+            )
+            cont = contingency_pct if contingency_pct is not None else "5"
+            rec_route = (route or "").strip().upper() or "AUTO"
+            if cruising_altitude and cruising_altitude.strip():
+                rec_alt = cruising_altitude.strip().upper()
+            elif is_ga:
+                rec_alt = "9000"
+            else:
+                rec_alt = "AUTO"
+            if rec_route == "AUTO":
+                notes.append(
+                    "Leaving route blank lets SimBrief pick the current AIRAC preferred IFR route."
+                )
+
+        set_safe_span_attributes(
+            span,
+            {
+                "flight.alternate_required": alt_req,
+                "flight.reserve_rule": resv,
+                "flight.recommended_route": rec_route,
+            },
+        )
+        return FlightAssumptions(
+            origin=orig,
+            destination=dest,
+            aircraft_type=acft,
+            flight_rules=rules,
+            simbrief_flightrules_code=sb_code,
+            alternate_required=alt_req,
+            alternate_reason=alt_why,
+            suggested_alternate=suggested_altn,
+            reserve_rule=resv,
+            reserve_explanation=resv_why,
+            contingency_pct=cont,
+            added_fuel=added_fuel,
+            recommended_route=rec_route,
+            recommended_altitude=rec_alt,
+            notes=notes,
+        )
 
 
 def format_seconds_hm(seconds: int | None) -> str:
