@@ -25,7 +25,10 @@ RUN adduser --disabled-password --gecos "" --home /home/appuser appuser
 
 # Install Python dependencies first to maximize Docker layer caching
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt \
+    && pip install --no-cache-dir \
+       "google-cloud-storage>=2.18.0,<4.0.0" \
+       "opentelemetry-exporter-gcp-trace>=1.9.0,<2.0.0"
 
 # Copy the ADK agent package and entrypoint script with non-root ownership
 COPY --chown=appuser:appuser flight_planner/ /app/flight_planner/

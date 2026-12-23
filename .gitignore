@@ -21,3 +21,18 @@ downloads/
 .DS_Store
 .vscode/
 .idea/
+
+# Terraform state, local overrides, and provider cache
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfvars
+*.tfvars.json
+!terraform.tfvars.example
+override.tf
+override.tf.json
+backend.hcl
+.terraform.lock.hcl
+

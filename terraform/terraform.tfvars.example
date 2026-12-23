@@ -1,0 +1,32 @@
+# Copy this file to `terraform.tfvars` and replace with your GCP project details:
+#   cp terraform.tfvars.example terraform.tfvars
+
+project_id  = "your-gcp-project-id"
+region      = "us-central1"
+environment = "dev"
+
+# Option A (Recommended on GCP): Keyless Vertex AI authentication via runtime Service Account
+use_vertex_ai = true
+
+# Option B: Use Google AI Studio API key from Secret Manager instead of Vertex AI
+# use_vertex_ai            = false
+# gemini_api_key_secret_id = "flightplanner-gemini-api-key"
+
+# Optional: Default SimBrief Pilot ID or username
+# simbrief_user_id = "123456"
+
+# Optional: Override default Gemini model
+# adk_model = "gemini-3.5-flash"
+
+# Persist downloaded OFP PDF / TXT / MSFS2024 .pln ADK artifacts in a private GCS bucket
+enable_gcs_artifacts = true
+
+# Optional: Grant specific users/groups direct Cloud Run invoker access
+# invoker_members = ["user:you@example.com"]
+
+# Scaling & session settings (keep max_instances = 1 when using in-memory ADK sessions)
+min_instances    = 0
+max_instances    = 1
+session_affinity = true
+memory           = "1Gi"
+cpu              = "1"

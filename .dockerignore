@@ -15,9 +15,12 @@ __pycache__/
 tests/
 pyproject.toml
 
-# Local runtime state, downloads, and docs not needed in container
+# Local runtime state, downloads, IaC, CI, and docs not needed in container
 data/
 downloads/
+terraform/
+.github/
+cloudbuild.yaml
 *.db
 *.pdf
 *.pln

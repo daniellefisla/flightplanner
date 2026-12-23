@@ -103,3 +103,13 @@ def test_entrypoint_explicit_service_uri_omits_no_use_local_storage(tmp_path: Pa
     assert "--trace_to_cloud" in argv
     # ADK forbids combining --no_use_local_storage with explicit service URIs
     assert "--no_use_local_storage" not in argv
+
+
+def test_entrypoint_artifact_uri_only_sets_memory_session_service(tmp_path: Path):
+    argv = _run_entrypoint_with_stub_adk(
+        tmp_path,
+        {"ARTIFACT_SERVICE_URI": "gs://my-flight-artifacts"},
+    )
+    assert "--artifact_service_uri=gs://my-flight-artifacts" in argv
+    assert "--session_service_uri=memory://" in argv
+    assert "--no_use_local_storage" not in argv

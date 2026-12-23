@@ -1,0 +1,79 @@
+# Google Cloud Build CI/CD pipeline:
+#   1. Run offline pytest suite (unit + stdio MCP + ADK InMemoryRunner)
+#   2. Build & push container image to Artifact Registry
+#   3. Declaratively deploy/update Cloud Run infrastructure via Terraform
+#
+# Run manually:
+#   gcloud builds submit --config=cloudbuild.yaml \
+#     --substitutions=_REGION=us-central1,_ARTIFACT_REPO=flightplanner,_SERVICE_NAME=flightplanner-adk
+
+substitutions:
+  _REGION: us-central1
+  _ARTIFACT_REPO: flightplanner
+  _SERVICE_NAME: flightplanner-adk
+  _ENVIRONMENT: dev
+  _TF_STATE_BUCKET: ""
+
+steps:
+  - id: test
+    name: python:3.13-slim
+    entrypoint: sh
+    args:
+      - -c
+      - |
+        pip install --no-cache-dir -r requirements.txt
+        python -m compileall -q flight_planner tests run_cli.py
+        pytest -v
+
+  - id: docker-build
+    name: gcr.io/cloud-builders/docker
+    waitFor: ["test"]
+    args:
+      - build
+      - -t
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/${_SERVICE_NAME}:${SHORT_SHA}"
+      - -t
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/${_SERVICE_NAME}:latest"
+      - .
+
+  - id: docker-push
+    name: gcr.io/cloud-builders/docker
+    waitFor: ["docker-build"]
+    args:
+      - push
+      - --all-tags
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/${_SERVICE_NAME}"
+
+  - id: terraform-apply
+    name: hashicorp/terraform:1.9
+    waitFor: ["docker-push"]
+    dir: terraform
+    entrypoint: sh
+    args:
+      - -c
+      - |
+        if [ -n "${_TF_STATE_BUCKET}" ]; then
+          cat > backend_override.tf <<EOF
+        terraform {
+          backend "gcs" {
+            bucket = "${_TF_STATE_BUCKET}"
+            prefix = "flightplanner-adk/${_ENVIRONMENT}"
+          }
+        }
+        EOF
+        fi
+        terraform init
+        terraform apply -auto-approve \
+          -var="project_id=${PROJECT_ID}" \
+          -var="region=${_REGION}" \
+          -var="environment=${_ENVIRONMENT}" \
+          -var="service_name=${_SERVICE_NAME}" \
+          -var="artifact_registry_repo_id=${_ARTIFACT_REPO}" \
+          -var="container_image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/${_SERVICE_NAME}:${SHORT_SHA}"
+
+images:
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/${_SERVICE_NAME}:${SHORT_SHA}"
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/${_SERVICE_NAME}:latest"
+
+options:
+  logging: CLOUD_LOGGING_ONLY

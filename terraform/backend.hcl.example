@@ -1,0 +1,7 @@
+# Example GCS remote state config for teams / CI pipelines.
+# 1. Uncomment `backend "gcs" {}` in `versions.tf`
+# 2. Copy to `backend.hcl` with your pre-created state bucket name
+# 3. Run: terraform init -backend-config=backend.hcl
+
+bucket = "your-gcp-project-id-terraform-state"
+prefix = "flightplanner-adk/dev"

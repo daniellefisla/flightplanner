@@ -45,6 +45,9 @@ fi
 
 if [ "${HAS_EXPLICIT_URI}" -eq 0 ]; then
   set -- "$@" --no_use_local_storage
+elif [ -z "${SESSION_SERVICE_URI:-}" ]; then
+  # Avoid attempting local .adk SQLite creation when only artifact/memory URI is set
+  set -- "$@" --session_service_uri=memory://
 fi
 
 if [ -n "${ALLOW_ORIGINS:-}" ]; then

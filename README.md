@@ -96,6 +96,15 @@ flightplanner/
 ├── pyproject.toml
 ├── .env.example
 ├── .gitignore
+├── Dockerfile                                 # Non-root Cloud Run container image for ADK Web UI
+├── docker-entrypoint.sh                       # Cloud Run entrypoint (PORT, probes, storage flags)
+├── .dockerignore                              # Keeps secrets, .venv, and state out of images
+├── cloudbuild.yaml                            # GCP Cloud Build CI/CD pipeline (pytest -> Docker -> Terraform)
+├── .github/workflows/ci.yml                   # GitHub Actions CI/CD (pytest, Docker, Terraform, WIF deploy)
+├── terraform/                                 # Declarative GCP Terraform IaC (Cloud Run, IAM, AR, GCS, Secret Manager)
+│   ├── versions.tf / variables.tf / outputs.tf
+│   ├── apis.tf / iam.tf / storage.tf / secrets.tf / cloud_run.tf
+│   └── terraform.tfvars.example / backend.hcl.example / README.md
 ├── run_cli.py                                 # Programmatic ADK InMemoryRunner CLI
 ├── flight_planner/                            # ADK-discoverable agent package
 │   ├── __init__.py                            # Re-exports `agent` for ADK CLI
@@ -248,18 +257,64 @@ What is tested:
 
 ---
 
-## Docker & Google Cloud Run Deployment
+## Docker, Terraform IaC & Google Cloud Run Deployment
 
-This repository includes a production-ready [Dockerfile](Dockerfile), [docker-entrypoint.sh](docker-entrypoint.sh), and [.dockerignore](.dockerignore) that package the agent, the bundled Aviation Weather & ATIS MCP server, and the **ADK Web UI** (`adk web`) for Docker and **Google Cloud Run**.
+This repository supports **both** quick imperative Docker/CLI workflows **and** declarative **Terraform Infrastructure as Code (`terraform/`)** + **CI/CD pipelines (`.github/workflows/ci.yml` and `cloudbuild.yaml`)** to deploy the agent, bundled Aviation Weather MCP server, and **ADK Web UI** (`adk web`) to **Google Cloud Run**.
 
 ### What the Container Setup Handles for Cloud Run
 - **Cloud Run `PORT` & Host Binding:** Listens on `0.0.0.0:${PORT:-8080}` with `--no-reload` (auto-reload is unsupported on Cloud Run).
 - **Non-Root Security:** Runs as unprivileged user `appuser` with writable ephemeral storage under `/tmp/flight_planner`.
-- **No Baked-In Secrets:** `.dockerignore` excludes `.env`, `.venv/`, `.git/`, and local databases so API keys are injected strictly at runtime.
+- **No Baked-In Secrets:** `.dockerignore` excludes `.env`, `.venv/`, `.git/`, `terraform/`, and local databases so API keys are injected strictly at runtime.
 - **Clean Signal Handling:** `docker-entrypoint.sh` starts `adk web` with `exec` so Cloud Run's `SIGTERM` cleanly terminates both Uvicorn and any child stdio MCP subprocesses.
-- **Optional Persistent Backends:** Automatically switches from in-memory storage (`--no_use_local_storage`) to managed storage when you set `SESSION_SERVICE_URI` (e.g., Cloud SQL / Agent Engine) or `ARTIFACT_SERVICE_URI` (e.g., `gs://your-bucket`).
+- **GCP Runtime Extras Built In:** Includes `google-cloud-storage` (for `ARTIFACT_SERVICE_URI=gs://...`) and `opentelemetry-exporter-gcp-trace` (for `ADK_TRACE_TO_CLOUD=true`).
 
-### 1. Build & Test Locally with Docker
+### 1. Declarative Provisioning with Terraform (Recommended for GCP)
+
+All GCP infrastructure is defined declaratively under [terraform/](terraform/README.md):
+- **APIs** ([apis.tf](terraform/apis.tf)): Enables Cloud Run, Artifact Registry, Cloud Build, Secret Manager, Vertex AI, IAM, GCS, Logging, and Cloud Trace.
+- **Least-Privilege IAM** ([iam.tf](terraform/iam.tf)): Dedicated runtime service account (`<service_name>-sa`) with scoped Vertex AI / Secret Manager / GCS / Logging permissions and no `allUsers` exposure by default.
+- **Artifact Registry & Persistent ADK Artifacts** ([storage.tf](terraform/storage.tf)): Docker repository with image retention policies + private versioned GCS bucket (`uniform_bucket_level_access`, `public_access_prevention = "enforced"`) auto-wired to `ARTIFACT_SERVICE_URI`.
+- **Secret Manager** ([secrets.tf](terraform/secrets.tf)): Provisions the secret container and secret-scoped IAM binding when `use_vertex_ai = false` (secret values are populated out-of-band so plaintext keys never enter Terraform state).
+- **Cloud Run v2 Service** ([cloud_run.tf](terraform/cloud_run.tf)): Configures `session_affinity = true`, `/list-apps` startup & liveness probes, `startup_cpu_boost`, and environment/secret wiring.
+
+```bash
+# 1. Configure your target GCP project
+cd terraform
+cp terraform.tfvars.example terraform.tfvars
+# Edit terraform.tfvars -> set project_id = "your-gcp-project-id"
+
+# 2. Bootstrap APIs & Artifact Registry
+terraform init
+terraform apply \
+  -target=google_project_service.required \
+  -target=google_artifact_registry_repository.app
+
+# 3. Build & push the Docker container image to Artifact Registry
+cd ..
+gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+docker build -t "us-central1-docker.pkg.dev/your-gcp-project-id/flightplanner/flightplanner-adk:latest" .
+docker push "us-central1-docker.pkg.dev/your-gcp-project-id/flightplanner/flightplanner-adk:latest"
+
+# 4. Apply the full Terraform stack (IAM, GCS artifacts bucket, Cloud Run service)
+cd terraform
+terraform plan
+terraform apply
+
+# 5. Open the authenticated ADK Web UI locally via Cloud Run proxy
+$(terraform output -raw proxy_command)
+```
+
+See [terraform/README.md](terraform/README.md) for Secret Manager mode (`use_vertex_ai = false`), remote GCS state (`backend.hcl.example`), and `terraform destroy`.
+
+### 2. CI/CD Pipelines Included
+
+- **GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)):**
+  - Runs on every PR and push to `main`: offline `pytest -v` harness, `docker build` verification, and `terraform fmt -check` + `terraform validate`.
+  - Includes a keyless **Workload Identity Federation (WIF)** deployment job (`deploy-cloud-run`) that builds/pushes a SHA-tagged image to Artifact Registry and runs `terraform apply` automatically when triggered via `workflow_dispatch`.
+- **Google Cloud Build ([cloudbuild.yaml](cloudbuild.yaml)):**
+  - Native GCP pipeline that runs `pytest -v`, builds & pushes to Artifact Registry, and applies `terraform/` with the new image tag.
+
+### 3. Build & Test Locally with Docker CLI
 
 ```bash
 # Build the image
@@ -273,7 +328,7 @@ docker run --rm -p 8080:8080 \
 
 Open `http://localhost:8080` and select **`flight_planner`**.
 
-### 2. Deploy to Google Cloud Run
+### 4. Quick Imperative Deploy to Cloud Run via `gcloud` CLI (Alternative)
 
 First, enable the required GCP APIs:
 
@@ -332,7 +387,7 @@ gcloud run deploy flightplanner-adk \
 
 *(Optionally add `,SIMBRIEF_USER_ID=123456` to `--set-env-vars`, or enter it in chat.)*
 
-### 3. Access the Deployed ADK Web UI Securely
+### 5. Access the Deployed ADK Web UI Securely
 
 Because `adk web` is a developer UI without built-in authentication, we deploy with `--no-allow-unauthenticated` so random internet traffic cannot consume your Gemini quota. Access it securely from your workstation via Cloud Run's authenticated proxy:
 
