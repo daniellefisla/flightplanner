@@ -125,6 +125,21 @@ resource "google_cloud_run_v2_service" "flightplanner" {
         }
       }
 
+      env {
+        name  = "ADK_MODEL_PRO"
+        value = var.adk_model_pro
+      }
+
+      env {
+        name  = "ADK_MODEL_FLASH"
+        value = var.adk_model_flash
+      }
+
+      env {
+        name  = "ADK_DYNAMIC_MODEL_ROUTING"
+        value = var.enable_dynamic_model_routing ? "true" : "false"
+      }
+
       dynamic "env" {
         for_each = trimspace(var.simbrief_user_id) != "" ? [1] : []
         content {

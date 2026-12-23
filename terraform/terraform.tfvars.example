@@ -15,8 +15,10 @@ use_vertex_ai = true
 # Optional: Default SimBrief Pilot ID or username
 # simbrief_user_id = "123456"
 
-# Optional: Override default Gemini model
-# adk_model = "gemini-3.5-flash"
+# Strategic model routing tiers (Pro for complex reasoning, Flash for fast tool execution)
+adk_model_pro                = "gemini-3.1-pro-preview"
+adk_model_flash              = "gemini-3.5-flash"
+enable_dynamic_model_routing = true
 
 # Persist downloaded OFP PDF / TXT / MSFS2024 .pln ADK artifacts in a private GCS bucket
 enable_gcs_artifacts = true

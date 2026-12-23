@@ -19,12 +19,13 @@ from google.adk.apps.base_events_summarizer import BaseEventsSummarizer
 from google.adk.tools import load_memory, preload_memory
 
 from .callbacks import audit_after_tool_callback, audit_before_tool_callback
-from .config import APP_NAME, SIM_ONLY_DISCLAIMER, get_model_name
+from .config import APP_NAME, SIM_ONLY_DISCLAIMER, get_model_for_role
 from .memory import (
     MemoryConsolidationPlugin,
     build_compaction_config,
     build_context_cache_config,
 )
+from .model_routing import ModelRoutingPlugin, ModelRoutingPolicy
 from .observability import (
     ObservabilityPlugin,
     configure_structured_logging,
@@ -86,28 +87,45 @@ When the pilot wants to create a new flight plan:
 def create_flight_dispatcher_agent(
     *,
     model: Any | None = None,
+    coordinator_model: Any | None = None,
+    specialist_model: Any | None = None,
     weather_tools: list[Any] | None = None,
     mcp_timeout: float = 15.0,
 ) -> LlmAgent:
-    """Assemble the complete multi-agent hierarchy (`root_agent`).
+    """Assemble the complete multi-agent hierarchy (`root_agent`) with tiered model routing.
 
-    Args:
-        model: Optional model ID or `BaseLlm` instance (e.g. `FakeLlm` in unit tests).
-        weather_tools: Optional override for `weather_briefing_agent`'s tools (defaults
-            to the live Aviation Weather `McpToolset`).
-        mcp_timeout: Startup/request timeout for the stdio MCP server.
+    By default, assigns the **Pro** tier (`ADK_MODEL_PRO`) to the root coordinator
+    for complex orchestration/regulatory reasoning and the **Flash** tier
+    (`ADK_MODEL_FLASH`) to the specialist execution sub-agents (`weather_briefing_agent`
+    and `simbrief_ops_agent`). Passing `model=` overrides all agents (convenient for
+    injecting a `FakeLlm` in unit tests).
     """
-    resolved_model = model if model is not None else get_model_name()
+    resolved_coordinator_model = (
+        coordinator_model
+        if coordinator_model is not None
+        else (model if model is not None else get_model_for_role("coordinator"))
+    )
+    resolved_specialist_model = (
+        specialist_model
+        if specialist_model is not None
+        else (model if model is not None else get_model_for_role("weather"))
+    )
+    resolved_simbrief_model = (
+        specialist_model
+        if specialist_model is not None
+        else (model if model is not None else get_model_for_role("simbrief"))
+    )
+
     weather_agent = create_weather_briefing_agent(
-        model=resolved_model,
+        model=resolved_specialist_model,
         tools=weather_tools,
         mcp_timeout=mcp_timeout,
     )
-    simbrief_agent = create_simbrief_ops_agent(model=resolved_model)
+    simbrief_agent = create_simbrief_ops_agent(model=resolved_simbrief_model)
 
     return LlmAgent(
         name="flight_dispatcher_agent",
-        model=resolved_model,
+        model=resolved_coordinator_model,
         description=(
             "Chief MSFS2024 flight dispatcher that plans IFR/VFR flights, gathers "
             "pilot inputs, checks live weather & ATIS via MCP, and orchestrates "
@@ -131,6 +149,8 @@ def create_flight_planner_app(
     *,
     name: str = APP_NAME,
     model: Any | None = None,
+    coordinator_model: Any | None = None,
+    specialist_model: Any | None = None,
     weather_tools: list[Any] | None = None,
     mcp_timeout: float = 15.0,
     redact_llm_inputs: bool | None = None,
@@ -139,12 +159,19 @@ def create_flight_planner_app(
     compaction_summarizer: BaseEventsSummarizer | None = None,
     enable_context_cache: bool | None = None,
     history_store: FlightHistoryStore | None = None,
+    routing_policy: ModelRoutingPolicy | None = None,
+    enable_dynamic_routing: bool | None = None,
 ) -> App:
-    """Create an ADK `App` wired with observability, context caching, compaction, and async memory consolidation."""
+    """Create an ADK `App` wired with strategic model routing, observability, context caching, compaction, and async memory consolidation."""
     agent = create_flight_dispatcher_agent(
         model=model,
+        coordinator_model=coordinator_model,
+        specialist_model=specialist_model,
         weather_tools=weather_tools,
         mcp_timeout=mcp_timeout,
+    )
+    resolved_policy = routing_policy or ModelRoutingPolicy.from_env(
+        dynamic_routing_enabled=enable_dynamic_routing,
     )
     return App(
         name=name,
@@ -155,7 +182,9 @@ def create_flight_planner_app(
             summarizer=compaction_summarizer,
         ),
         context_cache_config=build_context_cache_config(enabled=enable_context_cache),
+        # Order matters: ModelRoutingPlugin selects Flash vs. Pro BEFORE ObservabilityPlugin logs/traces the call.
         plugins=[
+            ModelRoutingPlugin(policy=resolved_policy),
             ObservabilityPlugin(redact_llm_inputs=redact_llm_inputs),
             MemoryConsolidationPlugin(history_store=history_store),
         ],
@@ -170,6 +199,7 @@ app = App(
     events_compaction_config=build_compaction_config(),
     context_cache_config=build_context_cache_config(),
     plugins=[
+        ModelRoutingPlugin(),
         ObservabilityPlugin(),
         MemoryConsolidationPlugin(),
     ],

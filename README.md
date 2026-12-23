@@ -50,6 +50,7 @@ Use this table as a guided curriculum through the codebase:
 | **Scoped Session State & `{var?}` Templates** | [flight_planner/tools/simbrief_tools.py](flight_planner/tools/simbrief_tools.py), [flight_planner/sub_agents/weather_agent.py](flight_planner/sub_agents/weather_agent.py) | Using `user:simbrief_user_id` (user-scoped), `last_ofp` (cross-agent shared state), `temp:tool_audit` (invocation-scoped), and optional `{last_ofp?}` templates. |
 | **ADK Session Artifacts** | [flight_planner/tools/simbrief_tools.py](flight_planner/tools/simbrief_tools.py) (`download_ofp_artifact`) | Calling `await tool_context.save_artifact(filename, types.Part.from_bytes(...))` so PDFs, `.pln`, and `.txt` kneeboards appear in `adk web`'s Artifacts panel. |
 | **Agent Lifecycle Callbacks & Plugin** | [flight_planner/callbacks.py](flight_planner/callbacks.py), [flight_planner/observability/plugin.py](flight_planner/observability/plugin.py) | Using `before_tool_callback` / `after_tool_callback` and an app-wide `BasePlugin` (`ObservabilityPlugin`) for intent-vs-outcome auditing, custom OTel spans, and active PII redaction. |
+| **Strategic Model Routing (Flash vs. Pro)** | [flight_planner/model_routing.py](flight_planner/model_routing.py), [flight_planner/agent.py](flight_planner/agent.py) | Role-based Pro (`flight_dispatcher_agent`) vs. Flash (`weather_briefing_agent`, `simbrief_ops_agent`) tiers plus dynamic per-request `ModelRoutingPlugin` downgrade/escalation in `before_model_callback`. |
 | **Context Compaction, Caching & Async Memory** | [flight_planner/memory/](flight_planner/memory/), [flight_planner/agent.py](flight_planner/agent.py) | Native ADK `EventsCompactionConfig` (`FlightBriefingEventSummarizer`), `ContextCacheConfig`, `preload_memory` / `load_memory`, and `MemoryConsolidationPlugin` running non-blocking background `asyncio` tasks. |
 | **Structured JSON Logging, OTel & PII Redaction** | [flight_planner/observability/](flight_planner/observability/) | Emitting Cloud-Logging-compatible JSON with trace correlation (`logging.googleapis.com/trace`), custom OpenTelemetry spans, and active defense-in-depth PII scrubbing. |
 | **Human-in-the-Loop (HITL) Design** | [flight_planner/services/simbrief_client.py](flight_planner/services/simbrief_client.py), [flight_planner/tools/simbrief_tools.py](flight_planner/tools/simbrief_tools.py) | Turning SimBrief's browser-session write restriction into a clean tracked HITL flow (`build_dispatch_url` -> user clicks Generate -> `get_flight_by_static_id`). |
@@ -115,6 +116,7 @@ flightplanner/
 │   ├── models.py                              # Pydantic v2 domain models
 │   ├── storage.py                             # Local SQLite flight history store
 │   ├── planning.py                            # FAA 1-2-3, reserves, VMC/IMC, runways, kneeboard TXT
+│   ├── model_routing.py                       # Strategic Flash vs. Pro routing policy & `ModelRoutingPlugin`
 │   ├── callbacks.py                           # ADK before/after tool PII-safe audit callbacks
 │   ├── observability/                         # Structured JSON logging, custom OTel spans, active PII redaction
 │   │   ├── redaction.py                       # Luhn CC, email, SSN, phone, API key, & pilot ID pseudonymizer
@@ -408,6 +410,20 @@ gcloud run services proxy flightplanner-adk --region "${REGION}" --port 8080
 Then open **http://localhost:8080** in Chrome! *(For team browser access without running a local proxy, enable **Identity-Aware Proxy (IAP)** on the Cloud Run service in the GCP Console.)*
 
 > **Why `--session-affinity --max-instances 1`?** By default, ADK sessions and the SQLite flight history log live in the container's memory/`/tmp`. Pinning to 1 instance with session affinity keeps multi-turn chats consistent for personal use or classroom demos. To scale horizontally across multiple Cloud Run instances, pass `SESSION_SERVICE_URI` (e.g., Cloud SQL PostgreSQL) and `ARTIFACT_SERVICE_URI=gs://your-bucket`.
+
+---
+
+## Strategic Model Routing (Flash vs. Pro)
+
+Rather than sending every turn to a single model, [flight_planner/model_routing.py](flight_planner/model_routing.py) pairs **static role-based tiering** with **dynamic per-request routing** (`ModelRoutingPlugin`):
+
+| Agent / Task | Default Tier | Default Model (`env`) | Dynamic Adjustment (`ModelRoutingPlugin`) |
+| :--- | :--- | :--- | :--- |
+| **`flight_dispatcher_agent`** (Root Coordinator) | **Pro** (Reasoning) | `gemini-3.1-pro-preview` (`ADK_MODEL_PRO`) | **Downgrades → Flash** for simple single-intent lookups (*"What is KORD METAR?"*, *"Download my PDF"*, *"List my flights"*). Stays on **Pro** for multi-step IFR/VFR planning, regulatory synthesis, and trade-offs. |
+| **`weather_briefing_agent`** (MCP Weather & ATIS) | **Flash** (Fast Tools) | `gemini-3.5-flash` (`ADK_MODEL_FLASH`) | **Escalates → Pro** for multi-airport hazardous weather / VFR-into-IMC / SIGMET safety trade-off analysis. |
+| **`simbrief_ops_agent`** (SimBrief Operations) | **Flash** (Fast Tools) | `gemini-3.5-flash` (`ADK_MODEL_FLASH`) | Stays on **Flash** for fast structured API calls, URL construction, and PDF/TXT/`.pln` downloads. |
+
+`ModelRoutingPlugin` runs **before** `ObservabilityPlugin` in `App.plugins`, updating `llm_request.model` in place, emitting a custom `flight_planner.routing.select_model` OpenTelemetry span + `"model.routed"` structured JSON log, and recording every decision in `temp:model_routing` session state.
 
 ---
 

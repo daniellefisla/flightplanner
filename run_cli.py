@@ -19,14 +19,25 @@ from google.adk.runners import InMemoryRunner
 from google.genai import types
 
 from flight_planner.agent import app
-from flight_planner.config import APP_NAME, SIM_ONLY_DISCLAIMER, get_default_simbrief_id, get_model_name
+from flight_planner.config import (
+    APP_NAME,
+    SIM_ONLY_DISCLAIMER,
+    get_default_simbrief_id,
+    get_flash_model_name,
+    get_pro_model_name,
+    is_dynamic_model_routing_enabled,
+)
 
 
 async def run_interactive_session() -> None:
     """Start an interactive multi-turn CLI session with `flight_dispatcher_agent`."""
     print("=" * 76)
     print("  MSFS2024 SimBrief & Aviation Weather Flight Planner (Google ADK)")
-    print(f"  Model: {get_model_name()} | SimBrief ID: {get_default_simbrief_id() or '(ask in chat)'}")
+    print(
+        f"  Models: Pro={get_pro_model_name()} | Flash={get_flash_model_name()} | "
+        f"Dynamic Routing={'ON' if is_dynamic_model_routing_enabled() else 'OFF'}"
+    )
+    print(f"  SimBrief ID: {get_default_simbrief_id() or '(ask in chat)'}")
     print(f"  {SIM_ONLY_DISCLAIMER}")
     print("  Type 'exit' or 'quit' to end the session.")
     print("=" * 76)

@@ -66,9 +66,27 @@ variable "gemini_api_key_secret_version" {
 }
 
 variable "adk_model" {
-  description = "Optional Gemini model override (ADK_MODEL). Leave blank to use google-adk's default."
+  description = "Optional single-model override (ADK_MODEL). Prefer adk_model_pro / adk_model_flash for strategic Flash vs. Pro routing."
   type        = string
   default     = ""
+}
+
+variable "adk_model_pro" {
+  description = "Reasoning / Pro-tier Gemini model for complex flight planning orchestration and safety escalations (ADK_MODEL_PRO)."
+  type        = string
+  default     = "gemini-3.1-pro-preview"
+}
+
+variable "adk_model_flash" {
+  description = "Fast / Flash-tier Gemini model for specialist tool execution and simple lookups (ADK_MODEL_FLASH)."
+  type        = string
+  default     = "gemini-3.5-flash"
+}
+
+variable "enable_dynamic_model_routing" {
+  description = "Enable dynamic per-request Flash/Pro model routing via ModelRoutingPlugin (ADK_DYNAMIC_MODEL_ROUTING)."
+  type        = bool
+  default     = true
 }
 
 variable "simbrief_user_id" {

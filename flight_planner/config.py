@@ -46,13 +46,60 @@ DATIS_BASE_URL: str = "https://datis.clowd.io/api"
 VATSIM_ATIS_URL: str = "https://data.vatsim.net/v3/afv-atis-data.json"
 
 
-def get_model_name() -> str:
-    """Return the configured Gemini/LiteLLM model ID.
+# Strategic model tier defaults (Pro for complex reasoning/orchestration, Flash for fast tool execution)
+DEFAULT_PRO_MODEL: str = "gemini-3.1-pro-preview"
+DEFAULT_FLASH_MODEL: str = LlmAgent.DEFAULT_MODEL  # e.g. "gemini-3.5-flash"
 
-    Reads ``ADK_MODEL`` from the environment and falls back to the installed
-    ``google-adk`` default model (``LlmAgent.DEFAULT_MODEL``).
+
+def get_pro_model_name() -> str:
+    """Return the Reasoning / Pro-tier Gemini model ID.
+
+    Reads ``ADK_MODEL_PRO``, then legacy ``ADK_MODEL``, falling back to ``DEFAULT_PRO_MODEL``.
     """
-    return os.getenv("ADK_MODEL", "").strip() or LlmAgent.DEFAULT_MODEL
+    return (
+        os.getenv("ADK_MODEL_PRO", "").strip()
+        or os.getenv("ADK_MODEL", "").strip()
+        or DEFAULT_PRO_MODEL
+    )
+
+
+def get_flash_model_name() -> str:
+    """Return the Fast / Flash-tier Gemini model ID for specialist tool execution.
+
+    Reads ``ADK_MODEL_FLASH``, then legacy ``ADK_MODEL``, falling back to ``DEFAULT_FLASH_MODEL``.
+    """
+    return (
+        os.getenv("ADK_MODEL_FLASH", "").strip()
+        or os.getenv("ADK_MODEL", "").strip()
+        or DEFAULT_FLASH_MODEL
+    )
+
+
+def get_model_for_role(role: str) -> str:
+    """Resolve the strategic model tier for a given agent or task role.
+
+    - ``coordinator`` / ``reasoning`` -> Pro tier (`ADK_MODEL_PRO`)
+    - ``weather`` / ``simbrief`` / ``compaction`` / ``fast`` -> Flash tier (`ADK_MODEL_FLASH`)
+    """
+    normalized = role.strip().lower()
+    if normalized in {"coordinator", "flight_dispatcher_agent", "reasoning", "pro"}:
+        return get_pro_model_name()
+    return get_flash_model_name()
+
+
+def is_dynamic_model_routing_enabled() -> bool:
+    """Return whether dynamic per-request Flash/Pro model routing is enabled."""
+    return os.getenv("ADK_DYNAMIC_MODEL_ROUTING", "true").strip().lower() not in {
+        "false",
+        "0",
+        "no",
+        "off",
+    }
+
+
+def get_model_name() -> str:
+    """Return the default Flash-tier model ID (backward-compatible helper)."""
+    return get_flash_model_name()
 
 
 def get_default_simbrief_id() -> str | None:

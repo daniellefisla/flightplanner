@@ -20,7 +20,7 @@ from google.adk.tools.mcp_tool import McpToolset, StdioConnectionParams
 from mcp import StdioServerParameters
 
 from ..callbacks import audit_after_tool_callback, audit_before_tool_callback
-from ..config import PROJECT_ROOT, SIM_ONLY_DISCLAIMER, get_model_name
+from ..config import PROJECT_ROOT, SIM_ONLY_DISCLAIMER, get_model_for_role
 
 WEATHER_AGENT_INSTRUCTION = f"""You are the **Weather & ATIS Briefing Specialist** (`weather_briefing_agent`) for an MSFS2024 flight planning assistant.
 
@@ -90,7 +90,7 @@ def create_weather_briefing_agent(
     resolved_tools = tools if tools is not None else [create_weather_mcp_toolset(timeout=mcp_timeout)]
     return LlmAgent(
         name="weather_briefing_agent",
-        model=model if model is not None else get_model_name(),
+        model=model if model is not None else get_model_for_role("weather"),
         description=(
             "Specialist for live aviation weather and ATIS: fetches NOAA METAR, TAF, "
             "PIREPs, SIGMETs, airport runways, real-world FAA D-ATIS and VATSIM ATIS, "

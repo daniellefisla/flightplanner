@@ -55,7 +55,26 @@ AVIATION_COMPACTION_PROMPT = (
 )
 
 _ICAO_TOKEN_RE = re.compile(r"\b[KCEGLPRVWYZ][A-Z]{3}\b")
+_NON_ICAO_WORDS: frozenset[str] = frozenset(
+    {
+        "CALL", "CHAT", "CITY", "CODE", "COPY", "COST", "CREW",
+        "EAST", "EDIT", "ELSE", "EVEN", "EVER", "EXIT",
+        "GATE", "GIVE", "GOOD", "GUST",
+        "KEEP", "KEYS", "KILO", "KIND", "KNOT", "KNOW",
+        "LAND", "LAST", "LEFT", "LIKE", "LINE", "LINK", "LIST", "LIVE", "LOAD", "LONG", "LOOK",
+        "PART", "PASS", "PAST", "PATH", "PLAN", "PLAY", "PLUS", "PORT", "PULL", "PUSH",
+        "RAIN", "RAMP", "RATE", "READ", "REAL", "RISK", "ROLE", "RULE",
+        "VERY", "VIEW",
+        "WAIT", "WANT", "WARM", "WEEK", "WELL", "WERE", "WEST", "WHAT", "WHEN", "WILL", "WIND", "WITH", "WORD", "WORK",
+        "YEAR", "YOUR",
+        "ZERO", "ZONE",
+    }
+)
 _STATIC_ID_RE = re.compile(r"\bADK_[A-Z0-9_]+\b")
+
+
+def _extract_icaos(text: str) -> set[str]:
+    return {t for t in _ICAO_TOKEN_RE.findall(text) if t not in _NON_ICAO_WORDS}
 
 
 def _extract_deterministic_summary(events: list[Event]) -> str:
@@ -75,11 +94,11 @@ def _extract_deterministic_summary(events: list[Event]) -> str:
                     tools_called.append(part.function_call.name)
                 if isinstance(part.function_call.args, dict):
                     arg_text = " ".join(str(v) for v in part.function_call.args.values())
-                    icaos.update(_ICAO_TOKEN_RE.findall(arg_text.upper()))
+                    icaos.update(_extract_icaos(arg_text.upper()))
                     static_ids.update(_STATIC_ID_RE.findall(arg_text))
             elif part.text:
                 cleaned = redact_text(" ".join(part.text.split())).text
-                icaos.update(_ICAO_TOKEN_RE.findall(cleaned))
+                icaos.update(_extract_icaos(cleaned))
                 static_ids.update(_STATIC_ID_RE.findall(cleaned))
                 snippet = cleaned[:220] + ("..." if len(cleaned) > 220 else "")
                 if ev.author == "user":

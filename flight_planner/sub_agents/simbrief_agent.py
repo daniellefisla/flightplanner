@@ -15,7 +15,7 @@ from typing import Any
 from google.adk.agents import LlmAgent
 
 from ..callbacks import audit_after_tool_callback, audit_before_tool_callback
-from ..config import SIM_ONLY_DISCLAIMER, get_model_name
+from ..config import SIM_ONLY_DISCLAIMER, get_model_for_role
 from ..tools.simbrief_tools import (
     build_dispatch_url,
     build_edit_url,
@@ -60,7 +60,7 @@ def create_simbrief_ops_agent(*, model: Any | None = None) -> LlmAgent:
     """Build the `simbrief_ops_agent` LlmAgent with custom SimBrief Python tools."""
     return LlmAgent(
         name="simbrief_ops_agent",
-        model=model if model is not None else get_model_name(),
+        model=model if model is not None else get_model_for_role("simbrief"),
         description=(
             "Specialist for all SimBrief operations: configuring SimBrief Pilot ID, "
             "fetching the latest OFP or a specific flight by static_id, listing local "
