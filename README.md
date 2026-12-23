@@ -50,6 +50,7 @@ Use this table as a guided curriculum through the codebase:
 | **Scoped Session State & `{var?}` Templates** | [flight_planner/tools/simbrief_tools.py](flight_planner/tools/simbrief_tools.py), [flight_planner/sub_agents/weather_agent.py](flight_planner/sub_agents/weather_agent.py) | Using `user:simbrief_user_id` (user-scoped), `last_ofp` (cross-agent shared state), `temp:tool_audit` (invocation-scoped), and optional `{last_ofp?}` templates. |
 | **ADK Session Artifacts** | [flight_planner/tools/simbrief_tools.py](flight_planner/tools/simbrief_tools.py) (`download_ofp_artifact`) | Calling `await tool_context.save_artifact(filename, types.Part.from_bytes(...))` so PDFs, `.pln`, and `.txt` kneeboards appear in `adk web`'s Artifacts panel. |
 | **Agent Lifecycle Callbacks & Plugin** | [flight_planner/callbacks.py](flight_planner/callbacks.py), [flight_planner/observability/plugin.py](flight_planner/observability/plugin.py) | Using `before_tool_callback` / `after_tool_callback` and an app-wide `BasePlugin` (`ObservabilityPlugin`) for intent-vs-outcome auditing, custom OTel spans, and active PII redaction. |
+| **Context Compaction, Caching & Async Memory** | [flight_planner/memory/](flight_planner/memory/), [flight_planner/agent.py](flight_planner/agent.py) | Native ADK `EventsCompactionConfig` (`FlightBriefingEventSummarizer`), `ContextCacheConfig`, `preload_memory` / `load_memory`, and `MemoryConsolidationPlugin` running non-blocking background `asyncio` tasks. |
 | **Structured JSON Logging, OTel & PII Redaction** | [flight_planner/observability/](flight_planner/observability/) | Emitting Cloud-Logging-compatible JSON with trace correlation (`logging.googleapis.com/trace`), custom OpenTelemetry spans, and active defense-in-depth PII scrubbing. |
 | **Human-in-the-Loop (HITL) Design** | [flight_planner/services/simbrief_client.py](flight_planner/services/simbrief_client.py), [flight_planner/tools/simbrief_tools.py](flight_planner/tools/simbrief_tools.py) | Turning SimBrief's browser-session write restriction into a clean tracked HITL flow (`build_dispatch_url` -> user clicks Generate -> `get_flight_by_static_id`). |
 | **Deterministic Rules vs. LLM Reasoning** | [flight_planner/planning.py](flight_planner/planning.py), [flight_planner/models.py](flight_planner/models.py) | Keeping Pydantic validation, FAA 1-2-3 math, VMC/IMC rules, and headwind math in pure unit-tested Python instead of prompting the LLM to guess. |
@@ -120,6 +121,9 @@ flightplanner/
 │   │   ├── logging.py                         # Cloud Logging JSON formatter with OTel trace correlation
 │   │   ├── tracing.py                         # Custom OpenTelemetry spans & Cloud Trace export
 │   │   └── plugin.py                          # App-wide ADK `ObservabilityPlugin` (BasePlugin)
+│   ├── memory/                                # Context compaction, context caching, & async memory consolidation
+│   │   ├── compaction.py                      # `FlightBriefingEventSummarizer`, `EventsCompactionConfig`, `ContextCacheConfig`
+│   │   └── consolidation.py                   # `MemoryConsolidationPlugin` (background asyncio memory tasks)
 │   ├── services/
 │   │   ├── simbrief_client.py                 # Async SimBrief JSON fetcher, URL builders, downloader
 │   │   └── weather_client.py                  # Async NOAA AWC, FAA D-ATIS, VATSIM ATIS client
@@ -404,6 +408,23 @@ gcloud run services proxy flightplanner-adk --region "${REGION}" --port 8080
 Then open **http://localhost:8080** in Chrome! *(For team browser access without running a local proxy, enable **Identity-Aware Proxy (IAP)** on the Cloud Run service in the GCP Console.)*
 
 > **Why `--session-affinity --max-instances 1`?** By default, ADK sessions and the SQLite flight history log live in the container's memory/`/tmp`. Pinning to 1 instance with session affinity keeps multi-turn chats consistent for personal use or classroom demos. To scale horizontally across multiple Cloud Run instances, pass `SESSION_SERVICE_URI` (e.g., Cloud SQL PostgreSQL) and `ARTIFACT_SERVICE_URI=gs://your-bucket`.
+
+---
+
+## Context Compaction, Context Caching & Async Memory Consolidation
+
+To keep long multi-turn dispatch sessions fast, cost-efficient, and stateful across sessions, [flight_planner/memory/](flight_planner/memory/) wires four complementary ADK memory mechanisms into `App`:
+
+1. **Conversational History Compaction (`EventsCompactionConfig` + `FlightBriefingEventSummarizer`)**
+   - Automatically compacts older turns every `ADK_COMPACTION_INTERVAL` invocations (default `5`) while keeping `ADK_COMPACTION_OVERLAP` recent invocations (`1`) for smooth continuity.
+   - `FlightBriefingEventSummarizer` ([compaction.py](flight_planner/memory/compaction.py)) preserves aviation-critical facts (ICAO airports, flight rules, `static_id`, tool names) while scrubbing PII and emitting a custom `flight_planner.memory.compact_events` OpenTelemetry span. Supports both LLM-backed summarization (with automatic deterministic fallback) and fast zero-cost deterministic compaction.
+2. **Gemini Context Caching (`ContextCacheConfig`)**
+   - Configured on `App` (`min_tokens=2048`, `ttl_seconds=1800`, `cache_intervals=10`) to cache multi-agent system instructions and SimBrief/MCP tool declarations across turns.
+3. **Long-Term Semantic Memory Recall (`preload_memory`, `load_memory`, & `get_pilot_memory_profile`)**
+   - `flight_dispatcher_agent` uses ADK's built-in `preload_memory` and `load_memory` tools to recall prior sessions from the configured ADK `MemoryService` (`InMemoryMemoryService` locally, or Vertex AI Memory Bank `agentengine://...` via `MEMORY_SERVICE_URI` on Cloud Run), paired with `get_pilot_memory_profile` for structured preferences.
+4. **Background / Async Memory Consolidation (`MemoryConsolidationPlugin`)**
+   - Registered on `App` ([consolidation.py](flight_planner/memory/consolidation.py)), fires a non-blocking `asyncio.create_task(...)` in `after_run_callback` so memory consolidation never blocks user response latency.
+   - Indexes PII-scrubbed turn events into ADK's `MemoryService` (`add_events_to_memory`), upserts consolidated pilot habits (preferred aircraft, frequent airports, IFR/VFR preference, weight units) into SQLite (`pilot_memory_profiles`), and cleanly drains all in-flight tasks in `close()` during graceful shutdown.
 
 ---
 

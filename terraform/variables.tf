@@ -222,6 +222,30 @@ variable "artifact_service_uri" {
   default     = ""
 }
 
+variable "memory_service_uri" {
+  description = "Optional ADK long-term memory backend URI (e.g., Vertex AI Memory Bank `agentengine://...` or `sqlite:///...`). Leave blank for in-memory service."
+  type        = string
+  default     = ""
+}
+
+variable "adk_compaction_interval" {
+  description = "Number of invocations between sliding-window conversational history compactions."
+  type        = number
+  default     = 5
+}
+
+variable "adk_compaction_overlap" {
+  description = "Number of overlapping invocations retained across consecutive compacted summaries."
+  type        = number
+  default     = 1
+}
+
+variable "adk_context_cache_enabled" {
+  description = "Enable Gemini context caching for system instructions and tool/MCP schemas."
+  type        = bool
+  default     = true
+}
+
 variable "deletion_protection" {
   description = "Enable deletion protection on the Cloud Run v2 service (set true for production)."
   type        = bool

@@ -73,6 +73,28 @@ class FlightHistoryStore:
                 ON tracked_flights (ofp_id)
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pilot_memory_profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    memory_key TEXT NOT NULL,
+                    memory_value TEXT NOT NULL,
+                    source_session_id TEXT NOT NULL DEFAULT '',
+                    occurrences INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (user_id, category, memory_key)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_pilot_memory_user
+                ON pilot_memory_profiles (user_id, updated_at DESC)
+                """
+            )
 
     def record_draft(
         self,
@@ -327,6 +349,103 @@ class FlightHistoryStore:
             return json.loads(row["ofp_json"])
         except json.JSONDecodeError:
             return None
+
+    def upsert_pilot_memory(
+        self,
+        *,
+        user_id: str,
+        category: str,
+        memory_key: str,
+        memory_value: str,
+        source_session_id: str = "",
+    ) -> dict[str, Any]:
+        """Insert or update a consolidated long-term pilot preference/fact in SQLite."""
+        now = _utc_now_iso()
+        clean_user = user_id.strip() or "default_pilot"
+        clean_cat = category.strip().lower()
+        clean_key = memory_key.strip().lower()
+        clean_val = memory_value.strip()
+
+        with self._connect() as conn:
+            existing = conn.execute(
+                """
+                SELECT id, occurrences, created_at FROM pilot_memory_profiles
+                WHERE user_id = ? AND category = ? AND memory_key = ?
+                LIMIT 1
+                """,
+                (clean_user, clean_cat, clean_key),
+            ).fetchone()
+
+            if existing:
+                new_occ = int(existing["occurrences"]) + 1
+                conn.execute(
+                    """
+                    UPDATE pilot_memory_profiles
+                    SET memory_value = ?, source_session_id = ?, occurrences = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (clean_val, source_session_id, new_occ, now, existing["id"]),
+                )
+                created_at = str(existing["created_at"])
+            else:
+                new_occ = 1
+                conn.execute(
+                    """
+                    INSERT INTO pilot_memory_profiles (
+                        user_id, category, memory_key, memory_value,
+                        source_session_id, occurrences, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    (clean_user, clean_cat, clean_key, clean_val, source_session_id, now, now),
+                )
+                created_at = now
+
+        return {
+            "user_id": clean_user,
+            "category": clean_cat,
+            "memory_key": clean_key,
+            "memory_value": clean_val,
+            "occurrences": new_occ,
+            "source_session_id": source_session_id,
+            "created_at": created_at,
+            "updated_at": now,
+        }
+
+    def list_pilot_memories(
+        self,
+        *,
+        user_id: str,
+        category: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Return consolidated long-term memories for a pilot ordered by recency."""
+        safe_limit = max(1, min(limit, 200))
+        with self._connect() as conn:
+            if category:
+                rows = conn.execute(
+                    """
+                    SELECT user_id, category, memory_key, memory_value,
+                           source_session_id, occurrences, created_at, updated_at
+                    FROM pilot_memory_profiles
+                    WHERE user_id = ? AND category = ?
+                    ORDER BY occurrences DESC, updated_at DESC
+                    LIMIT ?
+                    """,
+                    (user_id.strip(), category.strip().lower(), safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT user_id, category, memory_key, memory_value,
+                           source_session_id, occurrences, created_at, updated_at
+                    FROM pilot_memory_profiles
+                    WHERE user_id = ?
+                    ORDER BY occurrences DESC, updated_at DESC
+                    LIMIT ?
+                    """,
+                    (user_id.strip(), safe_limit),
+                ).fetchall()
+        return [dict(row) for row in rows]
 
     @staticmethod
     def _row_to_model(row: sqlite3.Row) -> TrackedFlight:

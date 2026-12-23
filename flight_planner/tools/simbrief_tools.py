@@ -386,6 +386,44 @@ def list_tracked_flights(
     }
 
 
+def get_pilot_memory_profile(
+    tool_context: ToolContext,
+    category: str = "",
+) -> dict[str, Any]:
+    """Retrieve consolidated long-term pilot preferences and flight habits from SQLite.
+
+    Reads durable preferences (preferred aircraft, frequent departure/arrival airports,
+    IFR/VFR preference, weight units, and recent routes) consolidated asynchronously
+    in the background after previous sessions.
+
+    Args:
+        category: Optional category filter (e.g. 'aircraft', 'airport', 'flight_rules',
+            'units', 'route'). Leave empty to return all consolidated preferences.
+
+    Returns:
+        Dictionary of consolidated pilot memories ordered by frequency and recency.
+    """
+    user_id = str(getattr(tool_context, "user_id", "") or "").strip()
+    if not user_id and hasattr(tool_context, "_invocation_context"):
+        user_id = str(getattr(tool_context._invocation_context, "user_id", "") or "").strip()
+    user_id = user_id or _resolve_simbrief_id("", tool_context) or "default_pilot"
+
+    store = _get_store()
+    memories = store.list_pilot_memories(
+        user_id=user_id,
+        category=category.strip() or None,
+    )
+    return {
+        "status": "success",
+        "count": len(memories),
+        "memories": memories,
+        "note": (
+            "These pilot preferences are consolidated asynchronously after each run "
+            "by MemoryConsolidationPlugin and complement ADK's semantic memory bank."
+        ),
+    }
+
+
 def plan_flight_assumptions(
     origin: str,
     destination: str,

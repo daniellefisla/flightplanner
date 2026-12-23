@@ -15,17 +15,29 @@ from typing import Any
 
 from google.adk.agents import LlmAgent
 from google.adk.apps import App
+from google.adk.apps.base_events_summarizer import BaseEventsSummarizer
+from google.adk.tools import load_memory, preload_memory
 
 from .callbacks import audit_after_tool_callback, audit_before_tool_callback
 from .config import APP_NAME, SIM_ONLY_DISCLAIMER, get_model_name
+from .memory import (
+    MemoryConsolidationPlugin,
+    build_compaction_config,
+    build_context_cache_config,
+)
 from .observability import (
     ObservabilityPlugin,
     configure_structured_logging,
     configure_tracing,
 )
+from .storage import FlightHistoryStore
 from .sub_agents.simbrief_agent import create_simbrief_ops_agent
 from .sub_agents.weather_agent import create_weather_briefing_agent
-from .tools.simbrief_tools import plan_flight_assumptions, set_simbrief_user_id
+from .tools.simbrief_tools import (
+    get_pilot_memory_profile,
+    plan_flight_assumptions,
+    set_simbrief_user_id,
+)
 
 # Initialize structured JSON logging (to stderr) and custom OpenTelemetry tracer provider
 configure_structured_logging()
@@ -64,7 +76,8 @@ When the pilot wants to create a new flight plan:
    - Transfer to `simbrief_ops_agent` to call `build_dispatch_url` and present the clickable pre-filled SimBrief link.
    - Remind the pilot to click **Generate Flight** in SimBrief and then tell you when ready so `simbrief_ops_agent` can pull the generated OFP by `static_id` and download PDF / TXT / MSFS2024 `.pln`.
 
-### Style & Safety Rules
+### Style, Memory & Safety Rules
+- Use `load_memory` and `get_pilot_memory_profile` when the pilot asks about past preferences, usual aircraft, home hub airports, or previous sessions (relevant memories are also preloaded automatically).
 - Always include a brief reminder on new flight plans and briefings that this is for **MSFS2024 flight simulation only** (never real-world navigation).
 - Be concise, structured, and pilot-friendly (use clear tables/bullets for fuel, route, runways, and weather).
 """
@@ -101,7 +114,13 @@ def create_flight_dispatcher_agent(
             "SimBrief flight retrieval, HITL creation/editing, and PDF/TXT/.pln downloads."
         ),
         instruction=COORDINATOR_INSTRUCTION,
-        tools=[set_simbrief_user_id, plan_flight_assumptions],
+        tools=[
+            set_simbrief_user_id,
+            plan_flight_assumptions,
+            get_pilot_memory_profile,
+            preload_memory,
+            load_memory,
+        ],
         sub_agents=[weather_agent, simbrief_agent],
         before_tool_callback=audit_before_tool_callback,
         after_tool_callback=audit_after_tool_callback,
@@ -115,8 +134,13 @@ def create_flight_planner_app(
     weather_tools: list[Any] | None = None,
     mcp_timeout: float = 15.0,
     redact_llm_inputs: bool | None = None,
+    compaction_interval: int | None = None,
+    overlap_size: int | None = None,
+    compaction_summarizer: BaseEventsSummarizer | None = None,
+    enable_context_cache: bool | None = None,
+    history_store: FlightHistoryStore | None = None,
 ) -> App:
-    """Create an ADK `App` wired with the app-wide `ObservabilityPlugin`."""
+    """Create an ADK `App` wired with observability, context caching, compaction, and async memory consolidation."""
     agent = create_flight_dispatcher_agent(
         model=model,
         weather_tools=weather_tools,
@@ -125,7 +149,16 @@ def create_flight_planner_app(
     return App(
         name=name,
         root_agent=agent,
-        plugins=[ObservabilityPlugin(redact_llm_inputs=redact_llm_inputs)],
+        events_compaction_config=build_compaction_config(
+            compaction_interval=compaction_interval,
+            overlap_size=overlap_size,
+            summarizer=compaction_summarizer,
+        ),
+        context_cache_config=build_context_cache_config(enabled=enable_context_cache),
+        plugins=[
+            ObservabilityPlugin(redact_llm_inputs=redact_llm_inputs),
+            MemoryConsolidationPlugin(history_store=history_store),
+        ],
     )
 
 
@@ -134,5 +167,10 @@ root_agent = create_flight_dispatcher_agent()
 app = App(
     name=APP_NAME,
     root_agent=root_agent,
-    plugins=[ObservabilityPlugin()],
+    events_compaction_config=build_compaction_config(),
+    context_cache_config=build_context_cache_config(),
+    plugins=[
+        ObservabilityPlugin(),
+        MemoryConsolidationPlugin(),
+    ],
 )

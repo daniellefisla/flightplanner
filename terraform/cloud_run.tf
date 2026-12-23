@@ -150,6 +150,29 @@ resource "google_cloud_run_v2_service" "flightplanner" {
       }
 
       dynamic "env" {
+        for_each = trimspace(var.memory_service_uri) != "" ? [1] : []
+        content {
+          name  = "MEMORY_SERVICE_URI"
+          value = trimspace(var.memory_service_uri)
+        }
+      }
+
+      env {
+        name  = "ADK_COMPACTION_INTERVAL"
+        value = tostring(var.adk_compaction_interval)
+      }
+
+      env {
+        name  = "ADK_COMPACTION_OVERLAP"
+        value = tostring(var.adk_compaction_overlap)
+      }
+
+      env {
+        name  = "ADK_CONTEXT_CACHE_ENABLED"
+        value = var.adk_context_cache_enabled ? "true" : "false"
+      }
+
+      dynamic "env" {
         for_each = trimspace(var.allow_origins) != "" ? [1] : []
         content {
           name  = "ALLOW_ORIGINS"
