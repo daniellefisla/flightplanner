@@ -1,0 +1,29 @@
+# Never bake secrets, local virtualenvs, git metadata, or test caches into the image
+.git/
+.gitignore
+.venv/
+venv/
+.env
+flight_planner/.env
+.env.example
+
+# Python caches & test artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+tests/
+pyproject.toml
+
+# Local runtime state, downloads, and docs not needed in container
+data/
+downloads/
+*.db
+*.pdf
+*.pln
+idea.md
+README.md
+run_cli.py
+.DS_Store
+.vscode/
+.idea/

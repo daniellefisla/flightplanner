@@ -248,6 +248,104 @@ What is tested:
 
 ---
 
+## Docker & Google Cloud Run Deployment
+
+This repository includes a production-ready [Dockerfile](Dockerfile), [docker-entrypoint.sh](docker-entrypoint.sh), and [.dockerignore](.dockerignore) that package the agent, the bundled Aviation Weather & ATIS MCP server, and the **ADK Web UI** (`adk web`) for Docker and **Google Cloud Run**.
+
+### What the Container Setup Handles for Cloud Run
+- **Cloud Run `PORT` & Host Binding:** Listens on `0.0.0.0:${PORT:-8080}` with `--no-reload` (auto-reload is unsupported on Cloud Run).
+- **Non-Root Security:** Runs as unprivileged user `appuser` with writable ephemeral storage under `/tmp/flight_planner`.
+- **No Baked-In Secrets:** `.dockerignore` excludes `.env`, `.venv/`, `.git/`, and local databases so API keys are injected strictly at runtime.
+- **Clean Signal Handling:** `docker-entrypoint.sh` starts `adk web` with `exec` so Cloud Run's `SIGTERM` cleanly terminates both Uvicorn and any child stdio MCP subprocesses.
+- **Optional Persistent Backends:** Automatically switches from in-memory storage (`--no_use_local_storage`) to managed storage when you set `SESSION_SERVICE_URI` (e.g., Cloud SQL / Agent Engine) or `ARTIFACT_SERVICE_URI` (e.g., `gs://your-bucket`).
+
+### 1. Build & Test Locally with Docker
+
+```bash
+# Build the image
+docker build -t flightplanner-adk .
+
+# Run locally with the ADK Web UI on http://localhost:8080
+docker run --rm -p 8080:8080 \
+  --env-file .env \
+  flightplanner-adk
+```
+
+Open `http://localhost:8080` and select **`flight_planner`**.
+
+### 2. Deploy to Google Cloud Run
+
+First, enable the required GCP APIs:
+
+```bash
+export PROJECT_ID="your-gcp-project-id"
+export REGION="us-central1"
+
+gcloud config set project "${PROJECT_ID}"
+gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com
+```
+
+#### Option A: Deploy Using Vertex AI (Recommended on GCP — No API Key Needed)
+
+Using Vertex AI authenticates via the Cloud Run service account instead of managing a Gemini API key:
+
+```bash
+gcloud services enable aiplatform.googleapis.com
+
+gcloud run deploy flightplanner-adk \
+  --source . \
+  --region "${REGION}" \
+  --port 8080 \
+  --memory 1Gi \
+  --cpu 1 \
+  --timeout 300 \
+  --session-affinity \
+  --max-instances 1 \
+  --no-allow-unauthenticated \
+  --set-env-vars "GOOGLE_GENAI_USE_ENTERPRISE=TRUE,GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GOOGLE_CLOUD_LOCATION=${REGION}"
+```
+
+*(Ensure the Cloud Run runtime service account has the **Vertex AI User** role: `roles/aiplatform.user`.)*
+
+#### Option B: Deploy Using a Google AI Studio `GOOGLE_API_KEY` via Secret Manager
+
+Store your Gemini API key securely in Secret Manager instead of plain env vars:
+
+```bash
+# Store your API key once in Secret Manager
+printf '%s' "YOUR_GEMINI_API_KEY" | gcloud secrets create gemini-api-key --data-file=-
+
+# Deploy from source (Cloud Build builds the Dockerfile automatically)
+gcloud run deploy flightplanner-adk \
+  --source . \
+  --region "${REGION}" \
+  --port 8080 \
+  --memory 1Gi \
+  --cpu 1 \
+  --timeout 300 \
+  --session-affinity \
+  --max-instances 1 \
+  --no-allow-unauthenticated \
+  --set-env-vars "GOOGLE_GENAI_USE_ENTERPRISE=FALSE" \
+  --set-secrets "GOOGLE_API_KEY=gemini-api-key:latest"
+```
+
+*(Optionally add `,SIMBRIEF_USER_ID=123456` to `--set-env-vars`, or enter it in chat.)*
+
+### 3. Access the Deployed ADK Web UI Securely
+
+Because `adk web` is a developer UI without built-in authentication, we deploy with `--no-allow-unauthenticated` so random internet traffic cannot consume your Gemini quota. Access it securely from your workstation via Cloud Run's authenticated proxy:
+
+```bash
+gcloud run services proxy flightplanner-adk --region "${REGION}" --port 8080
+```
+
+Then open **http://localhost:8080** in Chrome! *(For team browser access without running a local proxy, enable **Identity-Aware Proxy (IAP)** on the Cloud Run service in the GCP Console.)*
+
+> **Why `--session-affinity --max-instances 1`?** By default, ADK sessions and the SQLite flight history log live in the container's memory/`/tmp`. Pinning to 1 instance with session affinity keeps multi-turn chats consistent for personal use or classroom demos. To scale horizontally across multiple Cloud Run instances, pass `SESSION_SERVICE_URI` (e.g., Cloud SQL PostgreSQL) and `ARTIFACT_SERVICE_URI=gs://your-bucket`.
+
+---
+
 ## Practical Gotchas & Design Notes
 
 - **Why Human-in-the-Loop for SimBrief Create/Edit?** SimBrief deliberately prohibits headless server-side OFP generation to enforce Navigraph AIRAC licensing. Pre-filled `dispatch.simbrief.com/options/custom?...` links require zero developer keys and turn that constraint into a clean HITL teaching pattern.
