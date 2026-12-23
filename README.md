@@ -1,0 +1,256 @@
+# MSFS2024 SimBrief & Aviation Weather Flight Planner — Google ADK Teaching Project
+
+> **FLIGHT SIMULATION USE ONLY (MSFS2024):** This project, its weather briefings, and its SimBrief Operational Flight Plans (OFPs) are strictly for desktop flight simulation and educational purposes. **Never use for real-world aviation or navigation.**
+
+An end-to-end, open-source **Google Agent Development Kit (`google-adk`)** teaching project for Microsoft Flight Simulator 2024 (MSFS2024) pilots and AI engineers. It demonstrates how to design, build, run, and test a realistic multi-agent application combining:
+
+- **Multi-agent Coordinator + Specialist delegation (`sub_agents`)**
+- **Building & consuming a real Python MCP Server (`mcp.server.mcpserver.MCPServer` + ADK `McpToolset`)**
+- **Custom ADK Python tools with `ToolContext`, scoped session state (`user:`, `temp:`, shared state), and ADK Session Artifacts (`save_artifact`)**
+- **Deterministic domain logic separated from LLM orchestration** (FAA 1-2-3 IFR alternate rule, 30/45-min fuel reserves, VMC vs. IMC evaluation, wind-aligned runway recommendations)
+- **Human-in-the-Loop (HITL) workflow design** around SimBrief's browser-confirmed flight generation model
+- **Offline, deterministic `pytest` coverage** using `InMemoryRunner`, `FakeLlm`, `httpx.MockTransport`, and a live stdio `McpToolset` protocol test
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart TD
+    User["Pilot (adk web / adk run / run_cli.py)"] --> Root["flight_dispatcher_agent<br/>(Root Coordinator LlmAgent)"]
+
+    Root -->|"Delegate weather & ATIS"| WxAgent["weather_briefing_agent<br/>(Specialist LlmAgent)"]
+    Root -->|"Delegate SimBrief ops"| SbAgent["simbrief_ops_agent<br/>(Specialist LlmAgent)"]
+    Root -->|"Planning tools"| PlanTools["set_simbrief_user_id<br/>plan_flight_assumptions"]
+
+    WxAgent -->|"ADK McpToolset (stdio)"| McpServer["aviation_weather_server.py<br/>(Python MCP Server)"]
+    McpServer --> NOAA["NOAA aviationweather.gov<br/>(METAR, TAF, PIREP, SIGMET, Airports)"]
+    McpServer --> DATIS["FAA D-ATIS<br/>(datis.clowd.io)"]
+    McpServer --> VATSIM["VATSIM Live ATIS<br/>(data.vatsim.net)"]
+
+    SbAgent -->|"Custom ADK Tools + ToolContext"| SbTools["get_latest_flight / get_flight_by_static_id<br/>list_tracked_flights<br/>build_dispatch_url / build_edit_url<br/>download_ofp_artifact (PDF, TXT, .pln)"]
+    SbTools --> SimBriefRead["SimBrief Public JSON API<br/>(xml.fetcher.php?json=1)"]
+    SbTools --> SimBriefHITL["Pre-filled Browser Dispatch/Edit URL<br/>(Human-in-the-Loop Confirmation)"]
+    SbTools --> SQLite["Local SQLite Flight Log<br/>(data/flight_history.db)"]
+    SbTools --> Artifacts["Disk (./downloads) +<br/>ADK Session Artifacts"]
+```
+
+---
+
+## Google ADK Concepts Taught (Code Map)
+
+Use this table as a guided curriculum through the codebase:
+
+| ADK Concept | Where to Read It | What It Teaches |
+| :--- | :--- | :--- |
+| **ADK App & CLI Discovery** | [flight_planner/\_\_init\_\_.py](flight_planner/__init__.py), [flight_planner/agent.py](flight_planner/agent.py) | Exporting `root_agent` and `app = App(name="flight_planner", ...)` so `adk web .`, `adk run flight_planner`, and `adk api_server .` work automatically. |
+| **Multi-Agent Transfer (`sub_agents`)** | [flight_planner/agent.py](flight_planner/agent.py), [flight_planner/sub_agents/](flight_planner/sub_agents/) | Writing crisp `description` boundaries so the root coordinator delegates accurately and sub-agents hand control back cleanly. |
+| **MCP Server + ADK `McpToolset`** | [flight_planner/mcp_servers/aviation_weather_server.py](flight_planner/mcp_servers/aviation_weather_server.py), [flight_planner/sub_agents/weather_agent.py](flight_planner/sub_agents/weather_agent.py) | Writing a real stdio Python MCP server (`MCPServer`) with strict stderr logging hygiene and consuming it via `McpToolset` + `StdioConnectionParams`. |
+| **Custom Tools & `ToolContext`** | [flight_planner/tools/simbrief_tools.py](flight_planner/tools/simbrief_tools.py) | Typing & docstrings for tool schema generation, annotation-based `ToolContext` injection, and dependency injection for testing. |
+| **Scoped Session State & `{var?}` Templates** | [flight_planner/tools/simbrief_tools.py](flight_planner/tools/simbrief_tools.py), [flight_planner/sub_agents/weather_agent.py](flight_planner/sub_agents/weather_agent.py) | Using `user:simbrief_user_id` (user-scoped), `last_ofp` (cross-agent shared state), `temp:tool_audit` (invocation-scoped), and optional `{last_ofp?}` templates. |
+| **ADK Session Artifacts** | [flight_planner/tools/simbrief_tools.py](flight_planner/tools/simbrief_tools.py) (`download_ofp_artifact`) | Calling `await tool_context.save_artifact(filename, types.Part.from_bytes(...))` so PDFs, `.pln`, and `.txt` kneeboards appear in `adk web`'s Artifacts panel. |
+| **Agent Lifecycle Callbacks** | [flight_planner/callbacks.py](flight_planner/callbacks.py) | Using `before_tool_callback` and `after_tool_callback` for non-intrusive auditing (`return None` contract). |
+| **Human-in-the-Loop (HITL) Design** | [flight_planner/services/simbrief_client.py](flight_planner/services/simbrief_client.py), [flight_planner/tools/simbrief_tools.py](flight_planner/tools/simbrief_tools.py) | Turning SimBrief's browser-session write restriction into a clean tracked HITL flow (`build_dispatch_url` -> user clicks Generate -> `get_flight_by_static_id`). |
+| **Deterministic Rules vs. LLM Reasoning** | [flight_planner/planning.py](flight_planner/planning.py), [flight_planner/models.py](flight_planner/models.py) | Keeping Pydantic validation, FAA 1-2-3 math, VMC/IMC rules, and headwind math in pure unit-tested Python instead of prompting the LLM to guess. |
+| **Programmatic Runner (`InMemoryRunner`)** | [run_cli.py](run_cli.py) | Running an ADK `App` from your own Python script with event streaming and clean `await runner.close()` teardown. |
+| **Testing ADK Agents Offline** | [tests/test_adk_agents.py](tests/test_adk_agents.py), [tests/test_mcp_server.py](tests/test_mcp_server.py) | Testing multi-agent handoffs, tool calls, state, artifacts, and stdio MCP tool discovery in `pytest` without API keys or internet access. |
+
+---
+
+## Features Implemented
+
+1. **Connect via SimBrief Pilot ID or Username (No API Key Needed)**
+   - Reads `SIMBRIEF_USER_ID` from `.env` or accepts it conversationally and saves it to `user:simbrief_user_id`.
+   - Fetches full Operational Flight Plans via `https://www.simbrief.com/api/xml.fetcher.php?userid={ID}&json=1` (auto-detecting numeric `userid` vs `username`).
+2. **View Latest Flight & Local Tracked Flight History**
+   - SimBrief's public API only serves the latest OFP (or a specific `&static_id=...`). Every fetched or drafted flight is logged into a lightweight local SQLite database (`data/flight_history.db`) with cached OFP snapshots so you can list past flights and retrieve archived plans.
+3. **Download OFP Artifacts (PDF, TXT Kneeboard, MSFS2024 `.pln`)**
+   - `pdf`: Downloads SimBrief's official OFP PDF briefing.
+   - `msfs_pln` (or `pln`): Downloads the ready-to-load MSFS2024 / MSFS2020 `.pln` flight plan (preferring `mfs24` when present, falling back to `mfs`).
+   - `txt`: Renders a clean, cockpit-ready MSFS2024 kneeboard briefing `.txt` from the OFP JSON (plus `txt_full` to strip SimBrief's full HTML briefing to plain text).
+   - Saves files both to `./downloads/` AND as versioned **ADK Session Artifacts**.
+4. **Guided Flight Creation (IFR & VFR) with Human-in-the-Loop (HITL)**
+   - Asks conversationally for origin, destination, aircraft type, IFR/VFR, and preferences.
+   - Applies transparent planning assumptions:
+     - **IFR:** FAA 1-2-3 rule for alternates, 45-min reserve (`resvrule=45`), 5% contingency (`contpct=5`), nearby alternate suggestion.
+     - **VFR:** 30-min Day VFR / 45-min Night VFR reserve, `flightrules=v`, automatic `route=DCT` default for SimBrief compatibility, and live **VMC vs. IMC hazard check** (warns if departure or arrival is IFR/LIFR!).
+   - Emits a pre-filled `https://dispatch.simbrief.com/options/custom?...` link with a unique `static_id`. After you click **Generate Flight** in SimBrief, tell the agent and it automatically pulls the generated OFP by `static_id`.
+5. **Edit Existing Flights (Direct Browser Edit + Conversational Merge)**
+   - Provides SimBrief's direct editor URL (`https://www.simbrief.com/system/dispatch.php?editflight=last&static_id=...`) **and** supports conversational edits (e.g., *"change my alternate to KSJC and add 1500 lbs extra fuel"*) by merging overrides onto your existing OFP into a new pre-filled custom URL.
+6. **Live Aviation Weather & 3-Tier ATIS Verification (MCP Server)**
+   - **NOAA Aviation Weather Center** (`aviationweather.gov`): METAR, TAF, PIREPs, SIGMETs, and airport runway metadata (with custom `User-Agent` header and HTTP 204 handling).
+   - **Automatic 3-Tier ATIS Fallback:**
+     1. Real-world **FAA D-ATIS** (`datis.clowd.io/api/{ICAO}`) for major US airports
+     2. Live **VATSIM Network ATIS** (`data.vatsim.net/v3/afv-atis-data.json`) for international / staffed virtual airports
+     3. Live **NOAA METAR fallback** for smaller GA or unstaffed airports
+   - Cross-checks SimBrief's bundled METAR against live METAR/ATIS to flag stale winds, altimeter changes, or runway shifts.
+
+---
+
+## Project Structure
+
+```text
+flightplanner/
+├── README.md
+├── requirements.txt
+├── pyproject.toml
+├── .env.example
+├── .gitignore
+├── run_cli.py                                 # Programmatic ADK InMemoryRunner CLI
+├── flight_planner/                            # ADK-discoverable agent package
+│   ├── __init__.py                            # Re-exports `agent` for ADK CLI
+│   ├── agent.py                               # `root_agent` (Coordinator) & `app`
+│   ├── config.py                              # `.env` loader, endpoints, paths, disclaimer
+│   ├── models.py                              # Pydantic v2 domain models
+│   ├── storage.py                             # Local SQLite flight history store
+│   ├── planning.py                            # FAA 1-2-3, reserves, VMC/IMC, runways, kneeboard TXT
+│   ├── callbacks.py                           # ADK before/after tool audit callbacks
+│   ├── services/
+│   │   ├── simbrief_client.py                 # Async SimBrief JSON fetcher, URL builders, downloader
+│   │   └── weather_client.py                  # Async NOAA AWC, FAA D-ATIS, VATSIM ATIS client
+│   ├── tools/
+│   │   └── simbrief_tools.py                  # ADK Python tools with ToolContext & save_artifact
+│   ├── sub_agents/
+│   │   ├── weather_agent.py                   # `weather_briefing_agent` (ADK McpToolset)
+│   │   └── simbrief_agent.py                  # `simbrief_ops_agent` (SimBrief Python tools)
+│   └── mcp_servers/
+│       └── aviation_weather_server.py         # Standalone Python MCP Server (stdio / HTTP)
+└── tests/
+    ├── conftest.py                            # Realistic SimBrief, NOAA, D-ATIS, VATSIM fixtures
+    ├── test_models_and_storage.py
+    ├── test_planning.py
+    ├── test_simbrief_client.py
+    ├── test_weather_client.py
+    ├── test_simbrief_tools.py
+    ├── test_mcp_server.py                     # Real stdio MCP protocol test via ADK McpToolset
+    └── test_adk_agents.py                     # Full ADK InMemoryRunner + FakeLlm multi-agent tests
+```
+
+---
+
+## Quickstart Setup
+
+### 1. Activate the Virtual Environment & Install Dependencies
+
+Requires **Python 3.11+** (tested with Python 3.13 and `google-adk 2.17.x`).
+
+```bash
+# Activate the existing .venv (or create one with `python3 -m venv .venv`)
+source .venv/bin/activate
+
+# Install dependencies
+pip install -r requirements.txt
+```
+
+### 2. Configure Environment Variables
+
+Copy `.env.example` to `.env` and add your Gemini API key (or Vertex AI project) and optional SimBrief Pilot ID:
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env`:
+
+```bash
+GOOGLE_GENAI_USE_ENTERPRISE=FALSE
+GOOGLE_API_KEY=your_gemini_api_key_here
+SIMBRIEF_USER_ID=123456   # Optional: your numeric SimBrief Pilot ID or username
+```
+
+> **Tip:** To find your numeric SimBrief Pilot ID, log in at [dispatch.simbrief.com](https://dispatch.simbrief.com/) and check **Account Settings -> Pilot ID**. You can also skip setting `SIMBRIEF_USER_ID` in `.env` and simply tell the agent your ID in chat.
+
+---
+
+## Running the Project
+
+### Option 1: ADK Dev Web UI (Recommended for Teaching & Demos)
+
+Inspect live agent transfers, MCP tool calls, session state deltas, and saved PDF/TXT/`.pln` artifacts visually in your browser:
+
+```bash
+source .venv/bin/activate
+adk web .
+```
+
+Open `http://localhost:8000` and select **`flight_planner`** from the dropdown.
+
+### Option 2: ADK Terminal Runner
+
+```bash
+source .venv/bin/activate
+adk run flight_planner
+```
+
+### Option 3: Custom Programmatic Python CLI
+
+Shows how to wire `InMemoryRunner(app=app)` in your own Python application:
+
+```bash
+source .venv/bin/activate
+python run_cli.py
+```
+
+### Option 4: Run the Aviation Weather MCP Server Standalone
+
+You can also inspect or reuse the bundled MCP server independently (over `stdio` or `streamable-http`):
+
+```bash
+source .venv/bin/activate
+python -m flight_planner.mcp_servers.aviation_weather_server --transport stdio
+```
+
+---
+
+## Example Conversations to Try
+
+### 1. View Latest SimBrief Flight, Cross-Check Live ATIS, and Download for MSFS2024
+> **Pilot:** "Fetch my latest SimBrief flight, cross-check the departure and arrival weather against live ATIS, and download both the MSFS2024 `.pln` and a `.txt` kneeboard sheet."
+
+What happens under the hood:
+1. `flight_dispatcher_agent` transfers to `simbrief_ops_agent` -> calls `get_latest_flight()` -> populates `session.state["last_ofp"]` and `data/flight_history.db`.
+2. Transfers to `weather_briefing_agent` -> calls MCP `evaluate_flight_weather(...)` using the SimBrief METARs from `{last_ofp?}` -> compares against live NOAA METAR + FAA D-ATIS / VATSIM ATIS.
+3. Transfers to `simbrief_ops_agent` -> calls `download_ofp_artifact("msfs_pln")` and `download_ofp_artifact("txt")` -> saves files to `./downloads/` and as ADK Session Artifacts.
+
+### 2. Guided IFR Flight Creation (HITL + FAA 1-2-3 Rule)
+> **Pilot:** "I want to fly from KORD to KSFO."
+> **Agent:** Asks for IFR/VFR and aircraft type, checks live KORD/KSFO METAR/TAF/ATIS via MCP, applies FAA 1-2-3 rule (e.g. recommends `KOAK` alternate if KSFO ceilings < 2,000 ft), explains 45-min IFR reserve + 5% contingency, and generates a pre-filled SimBrief dispatch URL with a tracked `static_id`.
+> **Pilot:** *(Clicks URL, hits **Generate Flight** in SimBrief)* "Done, I generated it!"
+> **Agent:** Calls `get_flight_by_static_id()` using `pending_dispatch_static_id`, pulls the full OFP, and updates the SQLite log from `draft_url_created` to `fetched`.
+
+### 3. Guided VFR Flight with VMC/IMC Guardrail
+> **Pilot:** "Plan a VFR scenic flight from KSMO to KSBA in a C172."
+> **Agent:** Checks live weather at KSMO & KSBA via MCP (falling back gracefully to METAR if no D-ATIS/VATSIM ATIS is active), warns if either field is IMC/MVFR, applies 30-min Day VFR reserve + `route=DCT` + 5,500 ft VFR altitude, and generates the pre-filled SimBrief VFR URL (`flightrules=v`).
+
+### 4. Conversational Flight Editing & History Lookup
+> **Pilot:** "Show my tracked flight history, then edit my latest flight to use KSJC as the alternate and add 1500 lbs of extra fuel."
+> **Agent:** Calls `list_tracked_flights()`, then `build_edit_url(new_alternate="KSJC", added_fuel=1500)` returning both a pre-filled merged dispatch URL and SimBrief's direct `editflight=last` link.
+
+---
+
+## Running the Test Suite
+
+All unit, MCP stdio protocol, and multi-agent ADK tests run **100% offline** with **zero API keys required**:
+
+```bash
+source .venv/bin/activate
+pytest -v
+```
+
+What is tested:
+- **Models & SQLite Storage** (`tests/test_models_and_storage.py`): ICAO validation, Pydantic constraints, draft -> fetched lifecycle, user filtering, cached OFP lookup.
+- **Deterministic Aviation Planning** (`tests/test_planning.py`): VFR/MVFR/IFR/LIFR classification, FAA 1-2-3 rule edge cases, VFR-into-IMC blocker, headwind/crosswind 360° wraparound math, IFR/VFR reserve & `route=DCT` defaults, kneeboard `.txt` formatting.
+- **SimBrief Client & URLs** (`tests/test_simbrief_client.py`): `userid` vs `username`, `{}` empty-dict quirks, single vs list alternates, MSFS2024 `mfs24`/`mfs` link resolution, pre-filled dispatch & edit URLs, error handling.
+- **Weather & 3-Tier ATIS Client** (`tests/test_weather_client.py`): NOAA custom `User-Agent`, HTTP 204 handling, FAA D-ATIS -> VATSIM ATIS -> NOAA METAR fallback chain, SimBrief vs. live altimeter/wind discrepancy detection.
+- **ADK SimBrief Tools** (`tests/test_simbrief_tools.py`): `ToolContext` state updates, local cache fallback, conversational edit merging, and PDF / MSFS `.pln` / TXT / full-TXT downloads + ADK artifact registration.
+- **Real Stdio MCP Protocol Test** (`tests/test_mcp_server.py`): Spawns `aviation_weather_server.py` as a live subprocess and verifies ADK's `McpToolset` discovers all 6 MCP tools with valid Gemini function declarations.
+- **Full ADK Multi-Agent Runner Tests** (`tests/test_adk_agents.py`): Exercises `AgentLoader` CLI discovery, `InMemoryRunner` + `FakeLlm` sub-agent transfers, callbacks, optional `{last_ofp?}` state templates, HITL create-and-fetch turns, and real `InMemoryArtifactService` persistence.
+
+---
+
+## Practical Gotchas & Design Notes
+
+- **Why Human-in-the-Loop for SimBrief Create/Edit?** SimBrief deliberately prohibits headless server-side OFP generation to enforce Navigraph AIRAC licensing. Pre-filled `dispatch.simbrief.com/options/custom?...` links require zero developer keys and turn that constraint into a clean HITL teaching pattern.
+- **D-ATIS Geographic Coverage:** `datis.clowd.io` covers major US FAA D-ATIS airports. For international or GA fields, the weather MCP server automatically falls back to live VATSIM ATIS (`data.vatsim.net`) and then live NOAA METARs (`aviationweather.gov`).
+- **SimBrief JSON Empty-Object Quirk:** SimBrief's XML-to-JSON converter serializes empty XML tags as `{}` instead of `""`. The parser in `flight_planner/services/simbrief_client.py` safely coerces `{}` values so live OFPs never trigger type errors.
+- **Stdio MCP Server Logging:** When writing a Python MCP server using `stdio`, never call `print()` or log to `stdout` — `stdout` is strictly reserved for JSON-RPC frames. `aviation_weather_server.py` routes all logs to `sys.stderr`.

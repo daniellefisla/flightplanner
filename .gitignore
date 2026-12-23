@@ -1,0 +1,23 @@
+# Python & Virtual Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Secrets & Environment Variables
+.env
+flight_planner/.env
+
+# Generated Runtime Data & Downloads
+data/
+downloads/
+*.db
+*.pdf
+*.pln
+
+# Editors & OS
+.DS_Store
+.vscode/
+.idea/
